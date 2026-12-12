@@ -1,3 +1,16 @@
+diff --git a/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart b/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart
+index 4fc6b33e7..3604de934 100644
+--- a/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart
++++ b/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart
+@@ -310,7 +310,7 @@ void main() {
+ 
+     testWidgets('a wrapped headline grows downward instead of overlapping '
+         'the plot', (tester) async {
+-      tester.view.physicalSize = const Size(358, 1200);
++      tester.view.physicalSize = const Size(220, 1200);
+       tester.view.devicePixelRatio = 1;
+       addTearDown(tester.view.reset);
+ 
 diff --git a/test/services/window_service_test.dart b/test/services/window_service_test.dart
 index 2e5a10125..5780f1868 100644
 --- a/test/services/window_service_test.dart
