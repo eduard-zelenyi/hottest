@@ -189,7 +189,7 @@ class WorkerPool {
   String _address(int index) {
     final name = declarations[index].name;
     final file = splitTestName(name).$1;
-    return '$index ${index - _firstOfFile[file]!} $file\t${jsonEncode(name)}';
+    return '$index ${index - _firstOfFile[file]!} ${_countOfFile[file]!} $file\t${jsonEncode(name)}';
   }
 
   /// Only file reports list where tests are. That takes a stack trace per

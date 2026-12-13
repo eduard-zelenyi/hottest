@@ -409,6 +409,41 @@ void main() {
 }
 ''');
 
+    // A file whose main() interpolates random ids into its test names.
+    writeTest('dynamic_name_test.dart', '''
+import 'dart:math';
+import 'package:test/test.dart';
+
+void main() {
+  final id = 100000 + Random().nextInt(899999);
+  test('dynamic stream \$id', () => expect(id, greaterThan(0)));
+  test('dynamic second \$id', () => expect(id, greaterThan(0)));
+}
+''');
+
+    // A file that declares one test fewer when its statics are fresh, which
+    // must not run the neighbor of the same shape instead.
+    writeTest('shifted_a_test.dart', '''
+import 'package:fixture/state.dart';
+import 'package:test/test.dart';
+
+void main() {
+  flipped = true;
+  test('sets flipped for shifted_b', () => expect(true, isTrue));
+}
+''');
+    writeTest('shifted_b_test.dart', '''
+import 'package:fixture/state.dart';
+import 'package:test/test.dart';
+
+void main() {
+  if (flipped) {
+    test('case 0', () => expect(true, isTrue));
+  }
+  test('case 1', () => expect(true, isTrue));
+}
+''');
+
     // 16. Slow multi-test file alongside a fast file to verify straggler warning.
     writeTest('slow_straggler_test.dart', '''
 import 'package:test/test.dart';
@@ -759,4 +794,25 @@ void main() {
     expect(run.stdout, contains('on 1 of 2 workers'));
     expect(run.stdout, contains('Split it into smaller test files'));
   });
+
+  for (final mode in ['file', 'test']) {
+    test('tests with random ids in their names pass with --isolation=$mode', () async {
+      final run = await runHottest(['--isolation=$mode', '--workers=1', 'test/dynamic_name_test.dart']);
+      expect(run.exitCode, 0, reason: run.combined);
+      expect(run.tests, hasLength(2));
+      expect(run.tests.values, everyElement((result: 'success', skipped: false)));
+    });
+
+    test('a missing test does not match its neighbor of the same shape with --isolation=$mode', () async {
+      final run = await runHottest([
+        '--isolation=$mode',
+        '--workers=1',
+        '--name=case 0',
+        'test/shifted_a_test.dart',
+        'test/shifted_b_test.dart',
+      ]);
+      expect(run.exitCode, 1, reason: run.combined);
+      expect(run.stdout, contains('did not declare'));
+    });
+  }
 }
