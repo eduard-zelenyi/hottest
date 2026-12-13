@@ -228,9 +228,30 @@ void main() {
       expect(lines[3], matches('w01 navigation_test.dart.*7/18 +11 +1[.]4/32 +0[.]21 +400ms'));
       expect(lines[4], matches('w02 checkout_page_test.dart.*7/18 +11 +0[.]1/32 +0[.]08 +12.0s'));
       expect(lines[5], matches('w03 parked +0 +0[.]0/32 +0[.]02'));
-      expect(lines[6], matches('w04 off +0 +— +—'));
-      expect(lines[7], matches('w05 idle +0 +— +—'));
+      expect(lines[1], contains('1 off'));
+      expect(lines.join(), isNot(contains('w04')));
+      expect(lines[6], matches('w05 idle +0 +— +—'));
       expect(lines.last, contains('! w02  12.0s  Checkout Page'));
+    });
+
+    test('exited rows free space without renumbering the remaining timeline', () {
+      live.running.remove(7);
+      live.snapshot = () => [const WorkerRow(7, 'off'), const WorkerRow(3, 'idle'), const WorkerRow(12, 'parked')];
+      live.timeline = LiveTimeline(now: () => 0)..start(1, 'checkout_page_test.dart');
+      final lines = render(height: 5);
+      expect(lines[3], contains('w02'));
+      expect(lines[3], contains('╺'));
+      expect(lines[3].indexOf('━'), lines[2].indexOf('DONE'));
+      expect(lines[4], contains('w03'));
+      expect(lines[4], contains('parked'));
+      expect(lines.join(), isNot(contains('more')));
+    });
+
+    test('after the final exit only the summary remains', () {
+      live.running.clear();
+      live.snapshot = () => [const WorkerRow(7, 'off')];
+      expect(render(), hasLength(2));
+      expect(render().last, contains('1 off'));
     });
 
     test('shared file counts once but only each dispatched batch is assigned', () {
@@ -249,7 +270,7 @@ void main() {
 
     test('extra rechecks do not count as more file work', () {
       live.running[42] = RunningTest(file: 'a.dart', name: 'recheck', since: now, recheck: true);
-      expect(render()[8], matches('w06 a.dart.*recheck +0 +—'));
+      expect(render()[7], matches('w06 a.dart.*recheck +0 +—'));
     });
 
     test('timeline preserves DONE and keeps the resources aligned at different widths', () {

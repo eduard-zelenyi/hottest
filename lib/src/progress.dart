@@ -593,6 +593,10 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
       if (statuses[status] case final count?) '$count $status',
   ].join('  ');
   final lines = [title, ' Total $_cyan$total$_reset  $_dim$counts$_reset'];
+  // Index before filtering so a surviving worker keeps its label and history.
+  final slots = rows.indexed.where((slot) => slot.$2.status != 'off').toList();
+  if (slots.isEmpty) return lines.map((line) => truncate(line, width)).toList();
+
   final timeline = width >= 54 ? state.timeline : null;
   final tick = timeline?.tick ?? 0;
   final age = width >= (timeline == null ? 64 : 116);
@@ -619,7 +623,6 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
     '${fractionVisible ? '     TESTS' : ''}  LEFT${timeline == null ? '' : '  T/s'} ${'CPU'.padLeft(cpuWidth)}    GB${age ? '    AGE' : ''}$_reset',
   );
 
-  final slots = rows.indexed.toList();
   final available = height - lines.length;
   final overflow = slots.length > available;
   final limit = overflow ? available - 1 : slots.length;
@@ -642,7 +645,7 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
     final done = state.fileDone[file] ?? 0;
     final size = state.fileTotals[file] ?? 0;
     final assigned = test == null || test.recheck ? 0 : state.batchLeft[row.id] ?? size - done;
-    final usage = row.status == 'off' ? null : sample?.workers[row.id];
+    final usage = sample?.workers[row.id];
     final took = test == null ? null : now.difference(test.since);
     final slow = took != null && took > const Duration(seconds: 10);
     final name = file == null ? row.status : file.split(_pathSeparator).last;
