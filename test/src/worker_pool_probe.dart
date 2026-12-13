@@ -10,6 +10,56 @@ import 'package:hottest/src/worker_scaler.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('an idle file worker tears down and exits while another slot still owns queued tests', () async {
+    const files = ['test/short_test.dart', 'test/long_test.dart'];
+    (File(files.first)..createSync(recursive: true)).writeAsStringSync('''
+import 'dart:io';
+import 'package:test/test.dart';
+
+void main() {
+  tearDownAll(() => File('short_closed').createSync());
+  test('short', () {});
+}
+''');
+    File(files.last).writeAsStringSync('''
+import 'dart:io';
+import 'package:test/test.dart';
+
+void main() {
+  test('blocked', () async {
+    File('blocked').createSync();
+    while (!File('resume').existsSync()) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  });
+  test('still queued', () {});
+}
+''');
+    final sdk = Sdk.dart(dartSdkOfHottest());
+    final options = Options.parse(['--workers=2']);
+    final dill = File('build/hottest/tail.dill');
+    final compiled = await compileTestFiles(sdk, dill, options, files);
+    await compiled.compiler.quit();
+    final pool = WorkerPool(sdk, dill, options, files);
+    addTearDown(pool.exit);
+    final names = await pool.start();
+    expect(pool.liveWorkerPids, hasLength(2));
+    final results = pool.runAll(names, null);
+    try {
+      final clock = Stopwatch()..start();
+      while (!File('blocked').existsSync() || pool.liveWorkerPids.length != 1) {
+        if (clock.elapsed > const Duration(seconds: 10)) fail('Idle worker still alive: ${pool.liveWorkerPids}');
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(File('short_closed').existsSync(), isTrue);
+    } finally {
+      File('resume').createSync();
+      final completed = await results;
+      expect(completed, hasLength(3));
+      expect(completed.values.every((result) => result.passed), isTrue);
+    }
+  });
+
   test('worker pool lifecycle', () async {
     final files = [for (var index = 0; index < 7; index++) 'test/pool/file_${index}_test.dart'];
     for (final (index, file) in files.indexed) {

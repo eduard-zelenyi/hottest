@@ -208,6 +208,9 @@ class FileScheduler implements Scheduler {
     if (isDrained) {
       _notify();
       drained;
+    } else if (firstOfFile && _unclaimed.isEmpty) {
+      // Wake parked slots now, even when the last file starts a long test.
+      _notify();
     }
     return index;
   }
