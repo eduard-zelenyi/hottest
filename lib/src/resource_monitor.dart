@@ -107,6 +107,7 @@ class ResourceMonitor {
     required this.liveWorkers,
     this.interval = const Duration(milliseconds: 250),
     this.sampleMemory = false,
+    this.keepHistory = true,
     num? processors,
   }) : cpuCapacity = processors?.toDouble() ?? availableCpuCapacity(),
        _systemCpu = _SystemCpuSampler(processors: processors?.ceil() ?? availableProcessors());
@@ -120,6 +121,8 @@ class ResourceMonitor {
 
   double? clampSystemCpu(double? cores) => cores?.clamp(0.0, cpuCapacity);
 
+  /// Display-only monitoring needs just the latest sample.
+  final bool keepHistory;
   final List<ResourceSample> samples = [];
   final Map<int, ({int tMs, int cpuTimeMs})> _prev = {};
 
@@ -196,6 +199,7 @@ class ResourceMonitor {
     // (Linux `ps time` has 1-second resolution and oscillates per 500ms sample;
     // AdaptiveWorkerScaler compares window averages instead).
     final systemCpu = clampSystemCpu(rawSystemCpu);
+    if (!keepHistory) samples.clear();
     samples.add(
       ResourceSample(
         tMs: tMs,

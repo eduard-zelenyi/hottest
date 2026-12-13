@@ -233,6 +233,10 @@ hottest test/widgets test/a_test.dart # specific paths
 hottest e2e                           # tests in another folder
 ```
 
+In an interactive terminal, each worker keeps its row. **TESTS** and the bar show completed tests in the current file. **LEFT** includes the running test and the rest of the file. With `--isolation=test`, workers can share a file, so **LEFT** counts only that worker's current batch. An **idle** worker can take work, a **parked** worker is paused by automatic scaling, and **off** means the process exited.
+
+**CPU** uses 100% per core. Memory is resident memory (RSS) in MiB. The total includes the coordinator and all sampled workers, so shared pages can count more than once. **AGE** is the time spent on the current test. CI and redirected output keep the dot reporter.
+
 Standard flags match `flutter test` and `dart test`: `--total-shards`, `--shard-index`, `--test-randomize-ordering-seed`, `--file-reporter=json:<path>`, `--file-reporter=junit:<path>`, `--coverage`, `--dart-define`, `--flutter-command="puro flutter"`, and more. Run `hottest --help` for the full list.
 
 ---

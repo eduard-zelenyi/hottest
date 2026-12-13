@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:hottest/src/resource_monitor.dart';
 import 'package:hottest/src/run/worker_pool.dart';
 import 'package:hottest/src/run/worker_process.dart';
 import 'package:hottest/src/test_report.dart';
@@ -273,7 +274,7 @@ void warn(String line) {
 class LiveProgress implements Progress {
   LiveProgress(this._out, {required this.workers}) : _start = DateTime.now() {
     _out.write(_hideCursor);
-    _timer = Timer.periodic(const Duration(milliseconds: 80), (_) => _render());
+    _timer = Timer.periodic(const Duration(milliseconds: 200), (_) => _render());
   }
 
   final IOSink _out;
@@ -293,16 +294,14 @@ class LiveProgress implements Progress {
     state.pools[pool] = PoolLoad(count: count, expected: expected, workers: workers);
   }
 
-  /// Short labels for worker ids, 1, 2, 3 in the order they show up.
-  final Map<WorkerId, int> _labels = {};
-
   @override
-  void started(WorkerId worker, String file, String name) => busy(worker, file, quoteTestName(name));
+  void started(WorkerId worker, String file, String name) {
+    state.running[worker.value] = RunningTest(file: file, name: quoteTestName(name), since: DateTime.now());
+  }
 
   @override
   void busy(WorkerId worker, String file, String what) {
-    final label = _labels.putIfAbsent(worker, () => _labels.length + 1);
-    state.running[label] = RunningTest(file: file, name: what, since: DateTime.now());
+    state.running[worker.value] = RunningTest(file: file, name: what, since: DateTime.now(), recheck: true);
   }
 
   @override
@@ -315,7 +314,8 @@ class LiveProgress implements Progress {
     required PoolId pool,
     required Duration expected,
   }) {
-    state.running.remove(_labels[worker]);
+    stopped(worker);
+    state.fileDone[file] = (state.fileDone[file] ?? 0) + 1;
     state.finish(outcome);
     state.pools[pool]?.finish(took: took, expected: expected);
     if (outcome == TestOutcome.failed) {
@@ -324,7 +324,10 @@ class LiveProgress implements Progress {
   }
 
   @override
-  void stopped(WorkerId worker) => state.running.remove(_labels[worker]);
+  void stopped(WorkerId worker) {
+    state.running.remove(worker.value);
+    state.batchLeft.remove(worker.value);
+  }
 
   int _waiters = 0;
 
@@ -373,8 +376,9 @@ class LiveProgress implements Progress {
     final height = stdout.hasTerminal ? stdout.terminalLines : 40;
     final lines = renderLiveView(
       state,
-      width: width,
+      width: max(1, width - 1),
       maxWorkerLines: min(workers, max(1, height - 4)),
+      height: max(1, height - 1),
       elapsed: DateTime.now().difference(_start),
       now: DateTime.now(),
     );
@@ -394,7 +398,15 @@ class LiveState {
   /// The load of each pool of workers, by pool.
   final Map<PoolId, PoolLoad> pools = {};
 
-  /// What each worker runs, by its label.
+  final fileTotals = <String, int>{};
+  final fileDone = <String, int>{};
+
+  /// Only test isolation shares files. Its assignments end at the batch boundary.
+  final batchLeft = <int, int>{};
+  ResourceSample? Function()? resources;
+  List<WorkerRow> Function()? snapshot;
+
+  /// What each worker runs, by its process's worker id.
   final Map<int, RunningTest> running = {};
 
   /// What the run waits for while no test runs.
@@ -458,11 +470,12 @@ class PoolLoad {
 }
 
 class RunningTest {
-  const RunningTest({required this.file, required this.name, required this.since});
+  const RunningTest({required this.file, required this.name, required this.since, this.recheck = false});
 
   final String file;
   final String name;
   final DateTime since;
+  final bool recheck;
 }
 
 /// A test [DotProgress] names while it runs too long.
@@ -484,6 +497,7 @@ List<String> renderLiveView(
   required int maxWorkerLines,
   required Duration elapsed,
   required DateTime now,
+  int height = 40,
 }) {
   final counts = <String>[
     '${state.done}/${state.total}',
@@ -500,6 +514,11 @@ List<String> renderLiveView(
   final barWidth = max(10, min(40, width - visibleLength(summary) - 12));
   final bar = progressBar(state.done, state.total, barWidth, failed: state.failed > 0);
   final header = ' ${_bold}hottest$_reset  $bar  $summary';
+
+  if (state.snapshot != null && width >= 48 && height >= 5) {
+    final title = visibleLength(header) <= width ? header : summary;
+    return _workerTable(state, title, width, height, now);
+  }
 
   // The longest running first, they are what a human waits for.
   final running = state.running.entries.toList()..sort((a, b) => a.value.since.compareTo(b.value.since));
@@ -523,7 +542,114 @@ List<String> renderLiveView(
   if (running.isEmpty && waiting != null) {
     lines.add(truncate(' $_cyan$frame$_reset $_dim$waiting$_reset', width));
   }
-  return lines;
+  return lines.take(height).map((line) => truncate(line, width)).toList();
+}
+
+final _lineBreaks = RegExp(r'[\r\n\t]');
+final _pathSeparator = RegExp(r'[/\\]');
+
+/// Position in the list is the stable slot. The worker id changes on restart.
+class WorkerRow {
+  const WorkerRow(this.id, this.status);
+
+  final int id;
+  final String status;
+}
+
+List<String> _workerTable(LiveState state, String title, int width, int height, DateTime now) {
+  final rows = [...state.snapshot!()];
+  final ids = rows.map((row) => row.id).toSet();
+  // A failure recheck can start an extra process outside the normal slots.
+  for (final id in state.running.keys) {
+    if (!ids.contains(id)) rows.add(WorkerRow(id, 'recheck'));
+  }
+  final sample = state.resources?.call();
+  String cpu(double cores) => '${(cores * 100).round()}%';
+  String mib(int bytes) => (bytes / (1024 * 1024)).round().toString();
+  final total = sample == null
+      ? 'CPU —  RSS —'
+      : 'CPU ${cpu(sample.cpuCores + sample.coordinatorCpuCores)}  RSS ${mib(sample.rssBytes + sample.coordinatorRssBytes)} MiB';
+  final statuses = <String, int>{};
+  for (final row in rows) {
+    final status = state.running.containsKey(row.id) ? 'busy' : row.status;
+    statuses[status] = (statuses[status] ?? 0) + 1;
+  }
+  final counts = [
+    for (final status in ['busy', 'idle', 'parked', 'starting', 'stopping', 'off'])
+      if (statuses[status] case final count?) '$count $status',
+  ].join('  ');
+  final lines = [title, ' Total $_cyan$total$_reset  $_dim$counts$_reset'];
+  final age = width >= 64;
+  final barWidth = min(24, max(5, width ~/ 3 - 13));
+  final fileWidth = width - (4 + 9 + 5 + 5 + 6 + 6 + barWidth + (age ? 8 : 0));
+  String field(String value, int size) {
+    final text = truncate(value, size);
+    return text + ' ' * max(0, size - visibleLength(text));
+  }
+
+  lines.add(
+    '$_dim  ID ${field('FILE', fileWidth)} ${field('DONE', barWidth)}     TESTS  LEFT   CPU    MiB${age ? '     AGE' : ''}$_reset',
+  );
+
+  final slots = rows.indexed.toList();
+  final available = height - lines.length;
+  final overflow = slots.length > available;
+  final limit = overflow ? available - 1 : slots.length;
+  if (overflow) {
+    // Keep active work visible even when the last slots outlive the first.
+    slots.sort((a, b) {
+      final first = state.running.containsKey(a.$2.id);
+      final second = state.running.containsKey(b.$2.id);
+      return first == second
+          ? a.$1.compareTo(b.$1)
+          : first
+          ? -1
+          : 1;
+    });
+  }
+  String label(int slot) => 'w${(slot + 1).toString().padLeft(2, '0')}';
+  for (final (slot, row) in slots.take(limit)) {
+    final test = state.running[row.id];
+    final file = test?.file;
+    final done = state.fileDone[file] ?? 0;
+    final size = state.fileTotals[file] ?? 0;
+    final assigned = test == null || test.recheck ? 0 : state.batchLeft[row.id] ?? size - done;
+    final usage = row.status == 'off' ? null : sample?.workers[row.id];
+    final took = test == null ? null : now.difference(test.since);
+    final slow = took != null && took > const Duration(seconds: 10);
+    final name = file == null ? row.status : file.split(_pathSeparator).last;
+    final display = name.length > fileWidth && name.endsWith('_test.dart')
+        ? name.substring(0, name.length - '_test.dart'.length)
+        : name;
+    final bar = test == null || test.recheck ? ' ' * barWidth : progressBar(done, size, barWidth, failed: false);
+    final fraction = test == null
+        ? ''
+        : test.recheck
+        ? 'recheck'
+        : '$done/$size';
+    final color = slow || row.status == 'parked'
+        ? _yellow
+        : test == null
+        ? _dim
+        : _cyan;
+    lines.add(
+      '$color${label(slot).padLeft(4)} ${field(display, fileWidth)}$_reset $bar ${fraction.padLeft(9)} '
+      '${assigned.toString().padLeft(5)} ${(usage == null ? '—' : cpu(usage.cpuCores)).padLeft(5)} '
+      '${(usage == null ? '—' : mib(usage.rssBytes)).padLeft(6)}'
+      '${age ? ' $color${(took == null ? '—' : formatDuration(took)).padLeft(7)}$_reset' : ''}',
+    );
+  }
+  if (overflow) lines.add('$_dim   and ${slots.length - limit} more$_reset');
+  final active = slots.where((slot) => state.running.containsKey(slot.$2.id)).toList()
+    ..sort((a, b) => state.running[a.$2.id]!.since.compareTo(state.running[b.$2.id]!.since));
+  for (final (index, (slot, row)) in active.take(min(2, height - lines.length)).indexed) {
+    final test = state.running[row.id]!;
+    final took = now.difference(test.since);
+    final slow = took > const Duration(seconds: 10);
+    if (!slow && !test.recheck && index > 0) break;
+    lines.add(' ${slow ? '$_yellow!' : '$_dim›'} ${label(slot)}  ${formatDuration(took)}  ${test.name}$_reset');
+  }
+  return lines.map((line) => truncate(line.replaceAll(_lineBreaks, ' '), width)).toList();
 }
 
 /// The time left: the slowest pool, as tests can't move to the idle
@@ -551,7 +677,7 @@ String progressBar(int done, int total, int width, {required bool failed}) {
   final filled = (fraction * width).floor();
   final color = failed ? _red : _green;
   final rest = width - filled;
-  return '$color${'━' * filled}$_reset$_dim${'━' * rest}$_reset';
+  return '$color${'━' * filled}$_reset$_dim${'─' * rest}$_reset';
 }
 
 /// `850ms`, `12.3s` or `2m05s`.
