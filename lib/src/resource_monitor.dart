@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:math';
 
-/// One point-in-time CPU and RAM sample across the coordinator and all live
-/// worker processes.
+import 'package:hottest/src/processors.dart';
+import 'package:hottest/src/windows_resources.dart';
+
+/// One point-in-time CPU and RAM sample across the coordinator, all live
+/// worker processes, and (when available) total system CPU.
 class ResourceSample {
   const ResourceSample({
     required this.tMs,
@@ -12,6 +16,7 @@ class ResourceSample {
     required this.coordinatorCpuCores,
     required this.coordinatorRssBytes,
     required this.workers,
+    this.systemCpuCores,
   });
 
   /// Milliseconds since the test run started.
@@ -32,12 +37,18 @@ class ResourceSample {
   /// Per-worker CPU cores and RSS bytes, keyed by worker id.
   final Map<int, ({double cpuCores, int rssBytes})> workers;
 
+  /// Total active CPU cores across the entire machine (or container cgroup)
+  /// during this interval, including processes outside hottest, or null when
+  /// unavailable (e.g. first sample).
+  final double? systemCpuCores;
+
   Map<String, Object?> toJson() => {
     'tMs': tMs,
     'cpuCores': _round2(cpuCores),
     'rssBytes': rssBytes,
     'coordinatorCpuCores': _round2(coordinatorCpuCores),
     'coordinatorRssBytes': coordinatorRssBytes,
+    if (systemCpuCores != null) 'systemCpuCores': _round2(systemCpuCores!),
     'workers': {
       for (final MapEntry(:key, :value) in workers.entries)
         '$key': {'cpuCores': _round2(value.cpuCores), 'rssBytes': value.rssBytes},
@@ -79,17 +90,27 @@ class TestTimelineEntry {
   };
 }
 
-/// Raw OS sample of one process from `ps`.
+/// Raw OS sample of one process.
 typedef ProcessStat = ({int pid, int rssBytes, double pcpu, int cpuTimeMs});
 
-/// Periodically samples CPU core usage and RSS memory of the coordinator and
-/// all live worker processes with negligible overhead.
+/// Periodically samples CPU core usage and RSS memory of the coordinator,
+/// all live worker processes, and total machine CPU with negligible overhead.
 class ResourceMonitor {
-  ResourceMonitor({required this.clock, required this.liveWorkers, this.interval = const Duration(milliseconds: 250)});
+  ResourceMonitor({
+    required this.clock,
+    required this.liveWorkers,
+    this.interval = const Duration(milliseconds: 250),
+    num? processors,
+  }) : cpuCapacity = processors?.toDouble() ?? availableCpuCapacity(),
+       _systemCpu = _SystemCpuSampler(processors: processors?.ceil() ?? availableProcessors());
 
   final Stopwatch clock;
   final Iterable<({int workerId, int pid})> Function() liveWorkers;
   final Duration interval;
+  final double cpuCapacity;
+  final _SystemCpuSampler _systemCpu;
+
+  double? clampSystemCpu(double? cores) => cores?.clamp(0.0, cpuCapacity);
 
   final List<ResourceSample> samples = [];
   final Map<int, ({int tMs, int cpuTimeMs})> _prev = {};
@@ -99,7 +120,7 @@ class ResourceMonitor {
   bool _stopped = false;
 
   void start() {
-    if (Platform.isWindows || _timer != null) {
+    if (_timer != null) {
       return;
     }
     _stopped = false;
@@ -127,7 +148,9 @@ class ResourceMonitor {
       workersByPid[entry.pid] = entry.workerId;
     }
     final pids = [pid, ...workersByPid.keys];
+    _prev.removeWhere((processId, _) => processId != pid && !workersByPid.containsKey(processId));
     final tMs = clock.elapsedMilliseconds;
+    final rawSystemCpu = _systemCpu.sample(tMs);
     final stats = await _readProcessStats(pids);
     if (stats.isEmpty) {
       return;
@@ -160,6 +183,10 @@ class ResourceMonitor {
       totalRss += stat.rssBytes;
       perWorker[workerId] = (cpuCores: cpuCores, rssBytes: stat.rssBytes);
     }
+    // Preserve raw system CPU without per-sample max against worker ps deltas
+    // (Linux `ps time` has 1-second resolution and oscillates per 500ms sample;
+    // AdaptiveWorkerScaler compares window averages instead).
+    final systemCpu = clampSystemCpu(rawSystemCpu);
     samples.add(
       ResourceSample(
         tMs: tMs,
@@ -168,6 +195,7 @@ class ResourceMonitor {
         coordinatorCpuCores: coordinatorCpu,
         coordinatorRssBytes: coordinatorRss,
         workers: perWorker,
+        systemCpuCores: systemCpu,
       ),
     );
   }
@@ -212,9 +240,332 @@ class ResourceMonitor {
   };
 }
 
+/// Samples total active CPU cores on Windows, macOS (via Mach `host_statistics`) and
+/// Linux (via the tightest quota-bearing cgroup v2 `cpu.stat`, or `/proc/stat`
+/// filtered to affinity-allowed CPUs).
+class _SystemCpuSampler {
+  _SystemCpuSampler({required this.processors});
+
+  final int processors;
+  ({int user, int system, int idle, int nice})? _prevMac;
+  ({int active, int total})? _prevProc;
+  ({int tMs, int usageUsec})? _prevCgroup;
+  double? sample(int tMs) {
+    if (Platform.isWindows) {
+      return _sampleCounters(windowsSystemTimes(), processors);
+    }
+    if (Platform.isMacOS) {
+      return _sampleMac();
+    }
+    if (Platform.isLinux) {
+      return _sampleLinux(tMs);
+    }
+    return null;
+  }
+
+  double? _sampleMac() {
+    final now = _readMacHostCpuTicks();
+    if (now == null) {
+      return null;
+    }
+    final prev = _prevMac;
+    _prevMac = now;
+    if (prev == null) {
+      return null;
+    }
+    return macCpuCoresFromTickDelta(prev: prev, now: now, processors: processors);
+  }
+
+  double? _sampleLinux(int tMs) {
+    final dir = linuxCpuLimits.quotaDir;
+    if (dir != null) {
+      final usageUsec = _readCgroupCpuUsec('$dir/cpu.stat');
+      if (usageUsec != null) {
+        final prev = _prevCgroup;
+        _prevCgroup = (tMs: tMs, usageUsec: usageUsec);
+        if (prev != null && tMs > prev.tMs && usageUsec >= prev.usageUsec) {
+          return (usageUsec - prev.usageUsec) / ((tMs - prev.tMs) * 1000.0);
+        }
+        return null;
+      }
+    }
+    return _sampleCounters(
+      _readProcStatCpu(allowedCpus: linuxCpuLimits.allowed),
+      linuxCpuLimits.allowed?.length ?? processors,
+    );
+  }
+
+  double? _sampleCounters(({int active, int total})? now, int capacity) {
+    if (now == null) {
+      return null;
+    }
+    final prev = _prevProc;
+    _prevProc = now;
+    if (prev == null) {
+      return null;
+    }
+    return procStatCpuCoresFromDelta(prev: prev, now: now, processors: capacity);
+  }
+}
+
+/// Parses the aggregate `cpu` line (or affinity-allowed per-CPU lines) of
+/// Linux `/proc/stat` into `(active, total)` kernel jiffies.
+///
+/// When [allowedCpus] is provided, sums only the per-CPU lines (`cpu<id>`)
+/// belonging to [allowedCpus], falling back to the aggregate `cpu` line if
+/// per-CPU entries are missing.
+({int active, int total})? parseProcStatCpu(String content, {Set<int>? allowedCpus}) {
+  ({int active, int total})? parseLine(String line) {
+    final parts = line.trim().split(RegExp(r'\s+'));
+    // cpu[N] user nice system idle [iowait irq softirq steal ...]
+    if (parts.length < 5) {
+      return null;
+    }
+    final fields = [for (final p in parts.skip(1)) int.tryParse(p)];
+    if (fields.take(4).any((v) => v == null)) {
+      return null;
+    }
+    final user = fields[0]!;
+    final nice = fields[1]!;
+    final system = fields[2]!;
+    final idle = fields[3]!;
+    final iowait = fields.length > 4 ? (fields[4] ?? 0) : 0;
+    final irq = fields.length > 5 ? (fields[5] ?? 0) : 0;
+    final softirq = fields.length > 6 ? (fields[6] ?? 0) : 0;
+    final steal = fields.length > 7 ? (fields[7] ?? 0) : 0;
+    final active = user + nice + system + irq + softirq + steal;
+    final total = active + idle + iowait;
+    return (active: active, total: total);
+  }
+
+  if (allowedCpus != null && allowedCpus.isNotEmpty) {
+    var active = 0;
+    var total = 0;
+    var matched = 0;
+    for (final line in content.split('\n')) {
+      if (!line.startsWith('cpu') || line.startsWith('cpu ')) {
+        continue;
+      }
+      final space = line.indexOf(' ');
+      if (space <= 3) {
+        continue;
+      }
+      final id = int.tryParse(line.substring(3, space));
+      if (id == null || !allowedCpus.contains(id)) {
+        continue;
+      }
+      final parsed = parseLine(line);
+      if (parsed != null) {
+        active += parsed.active;
+        total += parsed.total;
+        matched++;
+      }
+    }
+    if (matched > 0) {
+      return (active: active, total: total);
+    }
+  }
+
+  for (final line in content.split('\n')) {
+    if (line.startsWith('cpu ')) {
+      return parseLine(line);
+    }
+  }
+  return null;
+}
+
+/// Parses `usage_usec <n>` from Linux cgroup v2 `/sys/fs/cgroup/cpu.stat`.
+int? parseCgroupCpuUsec(String content) {
+  final match = RegExp(r'^usage_usec\s+(\d+)', multiLine: true).firstMatch(content);
+  return match == null ? null : int.tryParse(match.group(1)!);
+}
+
+/// Computes active CPU cores from two `/proc/stat` snapshots.
+double? procStatCpuCoresFromDelta({
+  required ({int active, int total}) prev,
+  required ({int active, int total}) now,
+  required int processors,
+}) {
+  final dActive = now.active - prev.active;
+  final dTotal = now.total - prev.total;
+  if (dTotal <= 0 || dActive < 0) {
+    return null;
+  }
+  return (dActive / dTotal).clamp(0.0, 1.0) * processors;
+}
+
+/// Computes active CPU cores from two macOS `HOST_CPU_LOAD_INFO` tick snapshots,
+/// handling unsigned 32-bit counter wraparound.
+double? macCpuCoresFromTickDelta({
+  required ({int user, int system, int idle, int nice}) prev,
+  required ({int user, int system, int idle, int nice}) now,
+  required int processors,
+}) {
+  final dUser = (now.user - prev.user) & 0xFFFFFFFF;
+  final dSystem = (now.system - prev.system) & 0xFFFFFFFF;
+  final dIdle = (now.idle - prev.idle) & 0xFFFFFFFF;
+  final dNice = (now.nice - prev.nice) & 0xFFFFFFFF;
+  final dActive = dUser + dSystem + dNice;
+  final dTotal = dActive + dIdle;
+  if (dTotal <= 0) {
+    return null;
+  }
+  return (dActive / dTotal).clamp(0.0, 1.0) * processors;
+}
+
+String? _readFileOrNull(String path) {
+  try {
+    return File(path).readAsStringSync();
+  } on FileSystemException {
+    return null;
+  }
+}
+
+({int active, int total})? _readProcStatCpu({Set<int>? allowedCpus}) {
+  final content = _readFileOrNull('/proc/stat');
+  return content == null ? null : parseProcStatCpu(content, allowedCpus: allowedCpus);
+}
+
+int? _readCgroupCpuUsec(String path) {
+  final content = _readFileOrNull(path);
+  return content == null ? null : parseCgroupCpuUsec(content);
+}
+
+const _macHostCpuLoadInfo = 3; // HOST_CPU_LOAD_INFO
+const _macHostCpuLoadInfoCount = 4; // CPU_STATE_MAX (user, system, idle, nice)
+
+final _macMalloc = DynamicLibrary.process().lookupFunction<Pointer<Void> Function(IntPtr), Pointer<Void> Function(int)>(
+  'malloc',
+);
+final _macFree = DynamicLibrary.process().lookupFunction<Void Function(Pointer<Void>), void Function(Pointer<Void>)>(
+  'free',
+);
+final _machHostSelf = DynamicLibrary.process().lookupFunction<Uint32 Function(), int Function()>('mach_host_self');
+final int _macTaskSelf = DynamicLibrary.process().lookup<Uint32>('mach_task_self_').value;
+final _machPortDeallocate = DynamicLibrary.process()
+    .lookupFunction<Int32 Function(Uint32, Uint32), int Function(int, int)>('mach_port_deallocate');
+final _hostStatistics = DynamicLibrary.process()
+    .lookupFunction<
+      Int32 Function(Uint32, Int32, Pointer<Uint32>, Pointer<Uint32>),
+      int Function(int, int, Pointer<Uint32>, Pointer<Uint32>)
+    >('host_statistics');
+
+({int user, int system, int idle, int nice})? _readMacHostCpuTicks() {
+  if (!Platform.isMacOS) {
+    return null;
+  }
+  final info = _macMalloc(_macHostCpuLoadInfoCount * 4).cast<Uint32>();
+  final count = _macMalloc(4).cast<Uint32>();
+  if (info == nullptr || count == nullptr) {
+    if (info != nullptr) {
+      _macFree(info.cast());
+    }
+    if (count != nullptr) {
+      _macFree(count.cast());
+    }
+    return null;
+  }
+  final host = _machHostSelf();
+  try {
+    count.value = _macHostCpuLoadInfoCount;
+    final kr = _hostStatistics(host, _macHostCpuLoadInfo, info, count);
+    if (kr != 0 || count.value < _macHostCpuLoadInfoCount) {
+      return null;
+    }
+    return (user: info[0], system: info[1], idle: info[2], nice: info[3]);
+  } on Object {
+    return null;
+  } finally {
+    if (host != 0) {
+      _machPortDeallocate(_macTaskSelf, host);
+    }
+    _macFree(info.cast());
+    _macFree(count.cast());
+  }
+}
+
+/// Parses Linux `/proc/<pid>/stat` into a [ProcessStat] with 10ms tick
+/// precision (`utime + stime`), avoiding `ps time`'s 1-second truncation.
+ProcessStat? parseProcPidStat(
+  String content, {
+  required int pid,
+  int clockTicksPerSecond = 100,
+  int pageSizeBytes = 4096,
+}) {
+  final closeParen = content.lastIndexOf(')');
+  if (closeParen < 0 || closeParen + 2 >= content.length) {
+    return null;
+  }
+  // Fields after ') ' start at field 3 (state = index 0):
+  // field 14 = utime (index 11), field 15 = stime (index 12), field 24 = rss pages (index 21).
+  final fields = content.substring(closeParen + 2).trim().split(RegExp(r'\s+'));
+  if (fields.length <= 21) {
+    return null;
+  }
+  final utime = int.tryParse(fields[11]);
+  final stime = int.tryParse(fields[12]);
+  final rssPages = int.tryParse(fields[21]);
+  if (utime == null || stime == null || rssPages == null || clockTicksPerSecond <= 0) {
+    return null;
+  }
+  final cpuTimeMs = ((utime + stime) * 1000) ~/ clockTicksPerSecond;
+  return (pid: pid, rssBytes: max(0, rssPages) * pageSizeBytes, pcpu: 0.0, cpuTimeMs: cpuTimeMs);
+}
+
+int? _linuxClockTicks;
+int? _linuxPageSize;
+
+void _initLinuxSysconf() {
+  if (_linuxClockTicks != null && _linuxPageSize != null) {
+    return;
+  }
+  int query(String name, int fallback) {
+    try {
+      final result = Process.runSync('getconf', [name]);
+      if (result.exitCode == 0) {
+        final parsed = int.tryParse((result.stdout as String).trim());
+        if (parsed != null && parsed > 0) {
+          return parsed;
+        }
+      }
+    } on ProcessException {
+      // Fall back to Linux defaults.
+    }
+    return fallback;
+  }
+
+  _linuxClockTicks ??= query('CLK_TCK', 100);
+  _linuxPageSize ??= query('PAGESIZE', 4096);
+}
+
 Future<List<ProcessStat>> _readProcessStats(List<int> pids) async {
+  if (Platform.isWindows) {
+    return [for (final processId in pids) ?windowsProcessStat(processId)];
+  }
   if (pids.isEmpty) {
     return const [];
+  }
+  if (Platform.isLinux) {
+    _initLinuxSysconf();
+    final stats = <ProcessStat>[];
+    for (final processId in pids) {
+      final raw = _readFileOrNull('/proc/$processId/stat');
+      if (raw == null) {
+        continue;
+      }
+      final parsed = parseProcPidStat(
+        raw,
+        pid: processId,
+        clockTicksPerSecond: _linuxClockTicks!,
+        pageSizeBytes: _linuxPageSize!,
+      );
+      if (parsed != null) {
+        stats.add(parsed);
+      }
+    }
+    if (stats.isNotEmpty) {
+      return stats;
+    }
   }
   try {
     final result = await Process.run('ps', ['-o', 'pid=,rss=,pcpu=,time=', '-p', pids.join(',')]);
@@ -251,51 +602,43 @@ List<ProcessStat> parsePsOutput(String output) {
   return stats;
 }
 
-/// Parses a `ps` `time=` value (`MM:SS.cc`, `HH:MM:SS`, or `D-HH:MM:SS`) into
-/// milliseconds.
+/// Parses `ps` cumulative CPU time (`MM:SS.cc`, `HH:MM:SS`, `D-HH:MM:SS`)
+/// into milliseconds.
 int? parsePsTimeMs(String raw) {
-  var text = raw.trim();
-  if (text.isEmpty) {
+  final normalized = raw.trim().replaceAll(',', '.');
+  if (normalized.isEmpty) {
     return null;
   }
   var days = 0;
-  final dash = text.indexOf('-');
+  var rest = normalized;
+  final dash = rest.indexOf('-');
   if (dash >= 0) {
-    final parsedDays = int.tryParse(text.substring(0, dash));
+    final parsedDays = int.tryParse(rest.substring(0, dash));
     if (parsedDays == null) {
       return null;
     }
     days = parsedDays;
-    text = text.substring(dash + 1);
+    rest = rest.substring(dash + 1);
   }
-  final parts = text.split(':');
-  if (parts.length < 2 || parts.length > 3) {
-    return null;
-  }
-  final double? seconds = double.tryParse(parts.last.replaceAll(',', '.'));
-  if (seconds == null) {
-    return null;
-  }
-  final int hours;
-  final int minutes;
-  if (parts.length == 3) {
-    final h = int.tryParse(parts[0]);
-    final m = int.tryParse(parts[1]);
-    if (h == null || m == null) {
-      return null;
-    }
-    hours = h;
-    minutes = m;
-  } else {
-    final m = int.tryParse(parts[0]);
-    if (m == null) {
-      return null;
-    }
+  final parts = rest.split(':');
+  final double? seconds;
+  final int? minutes;
+  final int? hours;
+  if (parts.length == 2) {
     hours = 0;
-    minutes = m;
+    minutes = int.tryParse(parts[0]);
+    seconds = double.tryParse(parts[1]);
+  } else if (parts.length == 3) {
+    hours = int.tryParse(parts[0]);
+    minutes = int.tryParse(parts[1]);
+    seconds = double.tryParse(parts[2]);
+  } else {
+    return null;
   }
-  final totalSeconds = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
-  return (totalSeconds * 1000).round();
+  if (hours == null || minutes == null || seconds == null) {
+    return null;
+  }
+  return (((days * 24 + hours) * 60 + minutes) * 60 * 1000 + (seconds * 1000)).round();
 }
 
-double _round2(double value) => (value * 100).round() / 100;
+double _round2(double value) => (value * 100).roundToDouble() / 100;

@@ -163,8 +163,8 @@ class Worker {
   final WorkerId id;
   final Process _process;
 
-  /// OS process ID of this worker.
-  int get pid => _process.pid;
+  int? get samplingPid => hasExited ? null : _vmPid ?? (Platform.isWindows ? null : _process.pid);
+  int? _vmPid;
   final bool _hasCustomProfilePeriod;
   final _ready = Completer<Declared>();
   Completer<Declared>? _redeclared;
@@ -285,6 +285,7 @@ class Worker {
     switch (type) {
       case 'READY':
         final map = payload as Map;
+        _vmPid = map['pid'] as int?;
         final declarations = [
           for (final test in (map['tests'] as List).cast<Map>())
             (

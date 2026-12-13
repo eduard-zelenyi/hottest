@@ -163,7 +163,7 @@ void main() {
     expect(scheduler.isDrained, isTrue);
   });
 
-  test('drained completes when the last test is taken', () async {
+  test('drained completes when the last test is taken and resets after giveBack', () async {
     final scheduler = TestScheduler({
       'a_test.dart': [0],
     }, expectedMs: (_) => 10);
@@ -173,6 +173,16 @@ void main() {
     expect(scheduler.nextBatch(1), [0]);
     await wait;
     expect(done, isTrue);
+
+    scheduler.giveBack([0]);
+    expect(scheduler.isDrained, isFalse);
+    var redrained = false;
+    final waitAgain = scheduler.drained.then((_) => redrained = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(redrained, isFalse);
+    expect(scheduler.nextBatch(1), [0]);
+    await waitAgain;
+    expect(redrained, isTrue);
   });
 
   test('claims priority files before passing declared files and early helpers', () {
@@ -197,5 +207,24 @@ void main() {
     expect(scheduler.nextBatch(1), [1]);
     // Once all priority files are claimed, slot 2 claims the passing file.
     expect(scheduler.nextBatch(2), [2]);
+  });
+
+  test('tryReleaseSlot removes a paused slot from activeSlots so the remaining owner can batch again', () {
+    final scheduler = TestScheduler(
+      {
+        'big_test.dart': [0, 1, 2, 3, 4, 5, 6, 7],
+      },
+      expectedMs: (_) => 10,
+      workers: 2,
+    );
+    // Slot 0 owns big_test.dart and slot 1 helps steal from it (2 active slots).
+    expect(scheduler.nextBatch(0), [0, 1, 2, 3]);
+    expect(scheduler.nextBatch(1), [4]);
+    // While slot 1 is still attached, slot 0 cannot batch (2 active slots).
+    expect(scheduler.nextBatch(0), [5]);
+    // Releasing slot 1 restores single-owner batching for slot 0.
+    expect(scheduler.tryReleaseSlot(1), isTrue);
+    scheduler.workers = 1;
+    expect(scheduler.nextBatch(0), [6, 7]);
   });
 }

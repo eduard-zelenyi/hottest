@@ -15,12 +15,23 @@ abstract interface class Scheduler {
   /// The estimated time left of all tests not yet handed out.
   int get remainingMs;
 
+  /// Maximum number of additional workers that could immediately claim work
+  /// (unclaimed files under file isolation, remaining tests under test isolation).
+  int get claimableWork;
+
   /// How many workers share the tests.
   int get workers;
   set workers(int count);
 
+  /// Wakes workers waiting on [changed] (e.g. after concurrency adjustments).
+  void notifyChanged();
+
   /// Hands out one or more tests for [slot], empty when none is free right now.
   List<int> nextBatch(int slot, {int budgetMs = 50, int maxCount = 100});
+
+  /// Releases [slot] if it holds no pinned unfinished work, returning true when
+  /// [slot] is free to park or exit.
+  bool tryReleaseSlot(int slot);
 
   /// Returns [indices] from a worker that stopped before running them.
   void giveBack(List<int> indices);
@@ -86,10 +97,22 @@ class TestScheduler implements Scheduler {
 
   var _finished = (ms: 0, count: 0);
   var _changed = Completer<void>();
-  final _drained = Completer<void>();
+  var _drained = Completer<void>();
 
   @override
   bool get isDrained => _left == 0;
+
+  @override
+  int get claimableWork => _left;
+
+  @override
+  bool tryReleaseSlot(int slot) {
+    _release(slot);
+    return true;
+  }
+
+  @override
+  void notifyChanged() => _notify();
 
   @override
   Future<void> get changed => _changed.future;
@@ -219,6 +242,9 @@ class TestScheduler implements Scheduler {
         tests.claimed = false;
         _unclaimed.insert(0, file);
       }
+    }
+    if (_left > 0 && _drained.isCompleted) {
+      _drained = Completer<void>();
     }
     _notify();
   }
