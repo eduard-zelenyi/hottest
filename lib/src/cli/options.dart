@@ -22,6 +22,7 @@ const valueOptions = {
   'dart-flags',
   'coverage-path',
   'timeline-path',
+  'live',
   'file-reporter',
   'fill-package-kernels-after',
 };
@@ -88,6 +89,7 @@ class Options {
     required this.fileReporters,
     required this.coveragePath,
     this.timelinePath,
+    this.liveTimeline = false,
     required this.allowNetwork,
     required this.sdk,
     this.fillPackageKernelsAfter,
@@ -155,6 +157,11 @@ class Options {
       seed: seed,
       fileReporters: fileReporters,
       coveragePath: value('coverage-path') ?? (args.flag('coverage') ? 'coverage/lcov.info' : null),
+      liveTimeline: switch (value('live')) {
+        null || 'workers' => false,
+        'timeline' => true,
+        final other => throw UsageException('--live takes workers or timeline, got $other'),
+      },
       timelinePath: value('timeline-path') ?? (args.flag('timeline') ? 'build/hottest/timeline.html' : null),
       sdk: () {
         final requested = [
@@ -242,6 +249,7 @@ class Options {
   /// Where lcov coverage goes, null without `--coverage`.
   final String? coveragePath;
   final String? timelinePath;
+  final bool liveTimeline;
 
   /// Tests may reach the network, see `_NoNetwork` in the worker.
   final bool allowNetwork;

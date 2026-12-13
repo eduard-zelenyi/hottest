@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:hottest/src/live_timeline.dart';
 import 'package:hottest/src/progress.dart';
 import 'package:hottest/src/resource_monitor.dart';
 import 'package:hottest/src/run/worker_pool.dart';
@@ -237,6 +238,22 @@ void main() {
     test('extra rechecks do not count as more file work', () {
       live.running[42] = RunningTest(file: 'a.dart', name: 'recheck', since: now, recheck: true);
       expect(render()[8], matches('w06 a.dart.*recheck +0 +—'));
+    });
+
+    test('timeline preserves DONE and keeps the resources aligned at different widths', () {
+      live.timeline = LiveTimeline(now: () => 0)..start(0, 'navigation_test.dart');
+      for (var width = 54; width <= 150; width++) {
+        final lines = render(width: width);
+        expect(lines[2], contains('now'));
+        expect(lines[2], contains('T/s'));
+        expect(lines[3], contains('╺'));
+        expect(lines[3].indexOf('━'), lines[2].indexOf('DONE'));
+        expect(lines[3].indexOf('200'), lines[2].indexOf('MiB'));
+        expect(lines[3].length, width);
+      }
+      expect(render()[3], contains('━━━━────────'));
+      expect(render(width: 55)[3], contains('━━────'));
+      expect(render(width: 53)[2], contains('DONE'));
     });
 
     test('short terminals prioritize active slots and narrow ones never wrap', () {

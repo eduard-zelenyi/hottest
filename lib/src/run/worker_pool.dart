@@ -255,7 +255,7 @@ class WorkerPool {
     if (seed != null) {
       stdout.writeln('Shuffling test order with --test-randomize-ordering-seed=$seed');
     }
-    final progress = createProgress(workers: slots);
+    final progress = createProgress(workers: slots, timeline: _options.liveTimeline);
     // Fixed worker counts and watch runs have no adaptive sampler.
     ResourceMonitor? displayMonitor;
     final Map<int, TestResult> results;
@@ -633,6 +633,7 @@ class WorkerPool {
             if (live != null && isolation == Isolation.test) {
               live.batchLeft[worker.id.value] = batch.length - i;
             }
+            live?.timeline?.start(slot, file);
             progress.started(worker.id, file, name);
             final spanStartUs = timelineClock?.elapsedMicroseconds;
             final roundTrip = Stopwatch()..start();
@@ -648,6 +649,7 @@ class WorkerPool {
               // The tearDownAll of the file before crashed the worker, see
               // tearDownCrashes. This test and the rest of the batch run in
               // its replacement, as if nothing happened.
+              live?.timeline?.cancel(slot);
               progress.stopped(worker.id);
               scheduler.giveBack(batch.sublist(i));
               break;
@@ -658,6 +660,7 @@ class WorkerPool {
             // runs once more in the replacement; crashing again fails it.
             if (crashed && isolation == Isolation.test) {
               if (crashRetried.add(index)) {
+                live?.timeline?.cancel(slot);
                 progress.stopped(worker.id);
                 scheduler.giveBack(batch.sublist(i));
                 break;
@@ -698,6 +701,7 @@ class WorkerPool {
             }
             // The round trip, as thousands of tiny tests take mostly that.
             scheduler.finished(index, ms: roundTrip.elapsedMilliseconds, setUpAllMs: result.setUpAllMs);
+            live?.timeline?.finish(slot, failed: result.outcome == TestOutcome.failed);
             progress.finished(
               worker.id,
               file,

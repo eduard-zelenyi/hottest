@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:hottest/src/live_timeline.dart';
 import 'package:hottest/src/resource_monitor.dart';
 import 'package:hottest/src/run/worker_pool.dart';
 import 'package:hottest/src/run/worker_process.dart';
@@ -49,11 +50,13 @@ abstract interface class Progress {
 
 /// The live view when stdout is a terminal that understands ANSI escapes and
 /// no CI runs, the dots otherwise.
-Progress createProgress({required int workers}) {
+Progress createProgress({required int workers, bool timeline = false}) {
   if (!isInteractiveTerminal()) {
     return DotProgress(stdout);
   }
-  return LiveProgress(stdout, workers: workers);
+  final progress = LiveProgress(stdout, workers: workers);
+  if (timeline) progress.state.timeline = LiveTimeline();
+  return progress;
 }
 
 /// A human watches: stdout is a terminal that understands ANSI escapes,
@@ -398,6 +401,7 @@ class LiveState {
   /// The load of each pool of workers, by pool.
   final Map<PoolId, PoolLoad> pools = {};
 
+  LiveTimeline? timeline;
   final fileTotals = <String, int>{};
   final fileDone = <String, int>{};
 
@@ -579,16 +583,30 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
       if (statuses[status] case final count?) '$count $status',
   ].join('  ');
   final lines = [title, ' Total $_cyan$total$_reset  $_dim$counts$_reset'];
-  final age = width >= 64;
-  final barWidth = min(24, max(5, width ~/ 3 - 13));
-  final fileWidth = width - (4 + 9 + 5 + 5 + 6 + 6 + barWidth + (age ? 8 : 0));
+  final timeline = width >= 54 ? state.timeline : null;
+  final tick = timeline?.tick ?? 0;
+  final age = width >= (timeline == null ? 64 : 116);
+  final fractionVisible = timeline == null || width >= 72;
+  final barWidth = timeline == null ? min(24, max(5, width ~/ 3 - 13)) : ((width - 51) ~/ 2).clamp(6, 12);
+  // Fixed columns include the spaces between fields. At narrow widths keep
+  // the file bar and omit the numeric fraction before shrinking the lane.
+  final fixed = 4 + 5 + 5 + 6 + 5 + (fractionVisible ? 10 : 0) + (age ? 8 : 0) + (timeline == null ? 0 : 7);
+  final free = width - fixed - barWidth;
+  final targetFileWidth = (width ~/ 8).clamp(8, 18);
+  final seconds = timeline == null
+      ? 0
+      : ((free - targetFileWidth) ~/ LiveTimeline.cellsPerSecond).clamp(2, LiveTimeline.seconds);
+  final laneWidth = seconds * LiveTimeline.cellsPerSecond;
+  final fileWidth = free - laneWidth;
+  final axis = timeline == null ? '' : ' ${'-${seconds}s'.padRight(laneWidth - 3)}now';
   String field(String value, int size) {
     final text = truncate(value, size);
     return text + ' ' * max(0, size - visibleLength(text));
   }
 
   lines.add(
-    '$_dim  ID ${field('FILE', fileWidth)} ${field('DONE', barWidth)}     TESTS  LEFT   CPU    MiB${age ? '     AGE' : ''}$_reset',
+    '$_dim  ID$axis ${field('FILE', fileWidth)} ${field('DONE', barWidth)}'
+    '${fractionVisible ? '     TESTS' : ''}  LEFT${timeline == null ? '' : '   T/s'}   CPU    MiB${age ? '     AGE' : ''}$_reset',
   );
 
   final slots = rows.indexed.toList();
@@ -632,9 +650,12 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
         : test == null
         ? _dim
         : _cyan;
+    final rail = timeline == null ? '' : ' ${timeline.render(slot, tick, laneWidth, row.status)}';
+    final rate = timeline == null ? '' : ' ${timeline.rate(slot, tick).toString().padLeft(5)}';
+    final fileColor = timeline != null && file != null ? timeline.color(file) : color;
     lines.add(
-      '$color${label(slot).padLeft(4)} ${field(display, fileWidth)}$_reset $bar ${fraction.padLeft(9)} '
-      '${assigned.toString().padLeft(5)} ${(usage == null ? '—' : cpu(usage.cpuCores)).padLeft(5)} '
+      '$color${label(slot).padLeft(4)}$rail $fileColor${field(display, fileWidth)}$_reset $bar'
+      '${fractionVisible ? ' ${fraction.padLeft(9)}' : ''} ${assigned.toString().padLeft(5)}$rate ${(usage == null ? '—' : cpu(usage.cpuCores)).padLeft(5)} '
       '${(usage == null ? '—' : mib(usage.rssBytes)).padLeft(6)}'
       '${age ? ' $color${(took == null ? '—' : formatDuration(took)).padLeft(7)}$_reset' : ''}',
     );
