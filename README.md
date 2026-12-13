@@ -226,6 +226,7 @@ No changes to your project's `pubspec.yaml` or tests are needed:
 cd my_flutter_app
 
 hottest                               # run all tests in test/
+hottest --timeline                    # visualize how workers share the tests
 hottest --watch                       # hot-reload on every save
 hottest --watch --name="checkout"     # only matching tests
 hottest test/widgets test/a_test.dart # specific paths
@@ -235,6 +236,34 @@ hottest e2e                           # tests in another folder
 Standard flags match `flutter test` and `dart test`: `--total-shards`, `--shard-index`, `--test-randomize-ordering-seed`, `--file-reporter=json:<path>`, `--file-reporter=junit:<path>`, `--coverage`, `--dart-define`, `--flutter-command="puro flutter"`, and more. Run `hottest --help` for the full list.
 
 ---
+
+## Worker timeline
+
+Run `hottest --timeline` and open `build/hottest/timeline.html` in a browser.
+The report works offline.
+Each row shows one worker, with test spans colored by file.
+Drag across the timeline to zoom or use the + and − buttons.
+Search by test name or file and hover over a span or table row to see its result, timing, and why the scheduler picked it.
+
+Under `--isolation=test`, a circle marks **Load balancing** when a worker joins a file whose estimated work per worker exceeds a fair share.
+Hover to compare both estimates before the worker joined.
+A diamond marks **Work stealing** when all files are claimed and a worker takes queued work from another worker’s file.
+Filter by either decision to see when it happened and which workers shared the file.
+Tests sent together in a batch share a pick time.
+
+The result belongs to the displayed execution.
+Separate diagnostic reruns are omitted.
+Gaps mean no test was recorded, even if the worker was busy.
+Hover over either resource chart to see CPU and RAM at the nearest sample, taken every 250 ms.
+Zooming updates the peaks to cover the visible interval.
+Hottest includes the coordinator and workers.
+Other usage is the system total minus Hottest, an estimate because RSS can count shared pages more than once and samples can differ in timing.
+On macOS, physical RAM usage includes non-free cache pages.
+On Linux, CPU reflects applicable CPU limits and RAM covers the host.
+Very short runs may finish between samples.
+
+`--watch --timeline` replaces the report after each run.
+Use `--timeline-path=reports/tests.html` to choose another output file.
 
 ## On CI, with a cache
 
