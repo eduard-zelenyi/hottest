@@ -407,6 +407,7 @@ class LiveState {
 
   /// Only test isolation shares files. Its assignments end at the batch boundary.
   final batchLeft = <int, int>{};
+  double? cpuCapacity;
   ResourceSample? Function()? resources;
   List<WorkerRow> Function()? snapshot;
 
@@ -560,6 +561,14 @@ class WorkerRow {
   final String status;
 }
 
+String formatCpu(double cores, double capacity) {
+  final rounded = (capacity * 1000).round() / 1000;
+  final limit = rounded == rounded.truncate() ? rounded.toInt() : rounded;
+  return '${cores.toStringAsFixed(1)}/$limit';
+}
+
+String formatRamGb(int bytes) => (bytes / 1e9).toStringAsFixed(2);
+
 List<String> _workerTable(LiveState state, String title, int width, int height, DateTime now) {
   final rows = [...state.snapshot!()];
   final ids = rows.map((row) => row.id).toSet();
@@ -568,11 +577,12 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
     if (!ids.contains(id)) rows.add(WorkerRow(id, 'recheck'));
   }
   final sample = state.resources?.call();
-  String cpu(double cores) => '${(cores * 100).round()}%';
-  String mib(int bytes) => (bytes / (1024 * 1024)).round().toString();
+  final capacity = state.cpuCapacity;
+  String cpu(double cores) => capacity == null ? '—' : formatCpu(cores, capacity);
+  final cpuWidth = max(7, cpu(capacity ?? 0).length);
   final total = sample == null
       ? 'CPU —  RSS —'
-      : 'CPU ${cpu(sample.cpuCores + sample.coordinatorCpuCores)}  RSS ${mib(sample.rssBytes + sample.coordinatorRssBytes)} MiB';
+      : 'CPU ${cpu(sample.cpuCores + sample.coordinatorCpuCores)}  RSS ${formatRamGb(sample.rssBytes + sample.coordinatorRssBytes)} GB';
   final statuses = <String, int>{};
   for (final row in rows) {
     final status = state.running.containsKey(row.id) ? 'busy' : row.status;
@@ -590,7 +600,7 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
   final barWidth = timeline == null ? min(24, max(5, width ~/ 3 - 13)) : ((width - 51) ~/ 2).clamp(6, 12);
   // Fixed columns include the spaces between fields. At narrow widths keep
   // the file bar and omit the numeric fraction before shrinking the lane.
-  final fixed = 4 + 5 + 5 + 6 + 5 + (fractionVisible ? 10 : 0) + (age ? 8 : 0) + (timeline == null ? 0 : 7);
+  final fixed = 4 + 5 + cpuWidth + 5 + 5 + (fractionVisible ? 10 : 0) + (age ? 7 : 0) + (timeline == null ? 0 : 6);
   final free = width - fixed - barWidth;
   final targetFileWidth = (width ~/ 8).clamp(8, 18);
   final seconds = timeline == null
@@ -606,7 +616,7 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
 
   lines.add(
     '$_dim  ID$axis ${field('FILE', fileWidth)} ${field('DONE', barWidth)}'
-    '${fractionVisible ? '     TESTS' : ''}  LEFT${timeline == null ? '' : '   T/s'}   CPU    MiB${age ? '     AGE' : ''}$_reset',
+    '${fractionVisible ? '     TESTS' : ''}  LEFT${timeline == null ? '' : '  T/s'} ${'CPU'.padLeft(cpuWidth)}    GB${age ? '    AGE' : ''}$_reset',
   );
 
   final slots = rows.indexed.toList();
@@ -651,13 +661,13 @@ List<String> _workerTable(LiveState state, String title, int width, int height, 
         ? _dim
         : _cyan;
     final rail = timeline == null ? '' : ' ${timeline.render(slot, tick, laneWidth, row.status)}';
-    final rate = timeline == null ? '' : ' ${timeline.rate(slot, tick).toString().padLeft(5)}';
+    final rate = timeline == null ? '' : ' ${timeline.rate(slot, tick).toString().padLeft(4)}';
     final fileColor = timeline != null && file != null ? timeline.color(file) : color;
     lines.add(
       '$color${label(slot).padLeft(4)}$rail $fileColor${field(display, fileWidth)}$_reset $bar'
-      '${fractionVisible ? ' ${fraction.padLeft(9)}' : ''} ${assigned.toString().padLeft(5)}$rate ${(usage == null ? '—' : cpu(usage.cpuCores)).padLeft(5)} '
-      '${(usage == null ? '—' : mib(usage.rssBytes)).padLeft(6)}'
-      '${age ? ' $color${(took == null ? '—' : formatDuration(took)).padLeft(7)}$_reset' : ''}',
+      '${fractionVisible ? ' ${fraction.padLeft(9)}' : ''} ${assigned.toString().padLeft(5)}$rate ${(usage == null ? '—' : cpu(usage.cpuCores)).padLeft(cpuWidth)} '
+      '${(usage == null ? '—' : formatRamGb(usage.rssBytes)).padLeft(5)}'
+      '${age ? ' $color${(took == null ? '—' : formatDuration(took)).padLeft(6)}$_reset' : ''}',
     );
   }
   if (overflow) lines.add('$_dim   and ${slots.length - limit} more$_reset');

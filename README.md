@@ -238,7 +238,7 @@ In an interactive terminal, each worker keeps its row. **TESTS** and the bar sho
 
 With `--live=timeline`, each character represents 250 ms. Thin lines show finished tests, thick lines show a test in progress, and `×` marks a failure. When several tests finish in a cell, `┴` marks the one-second boundaries. **T/s** counts completions in the last four full cells. The **DONE** bar still tracks the file. The timeline fits 2–10 seconds depending on terminal width and falls back to the worker view below 55 columns. Add `--timeline` separately to save the HTML report.
 
-**CPU** uses 100% per core. Memory is resident memory (RSS) in MiB. The total includes the coordinator and all sampled workers, so shared pages can count more than once. **AGE** is the time spent on the current test. CI and redirected output keep the dot reporter.
+**CPU** shows active cores divided by available cores, so `16.4/32` means 16.4 cores in use out of 32. Memory is resident memory (RSS) in GB. The total includes the coordinator and all sampled workers, so shared pages can count more than once. **AGE** is the time spent on the current test. CI and redirected output keep the dot reporter.
 
 Standard flags match `flutter test` and `dart test`: `--total-shards`, `--shard-index`, `--test-randomize-ordering-seed`, `--file-reporter=json:<path>`, `--file-reporter=junit:<path>`, `--coverage`, `--dart-define`, `--flutter-command="puro flutter"`, and more. Run `hottest --help` for the full list.
 

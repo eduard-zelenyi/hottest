@@ -269,6 +269,7 @@ class WorkerPool {
               interval: const Duration(milliseconds: 500),
               keepHistory: false,
             )..start());
+        progress.state.cpuCapacity = monitor.cpuCapacity;
         progress.state.resources = () {
           final sample = monitor.samples.lastOrNull;
           if (sample == null || monitor.clock.elapsedMilliseconds - sample.tMs > 2000) return null;

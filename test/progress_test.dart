@@ -182,6 +182,7 @@ void main() {
           const WorkerRow(14, 'off'),
           const WorkerRow(15, 'idle'),
         ];
+      live.cpuCapacity = 32;
       live.resources = () => const ResourceSample(
         tMs: 200,
         cpuCores: 1.5,
@@ -209,13 +210,24 @@ void main() {
       now: now,
     ).map(_plain).toList();
 
+    test('CPU uses available cores and RAM stays in GB even below one GB', () {
+      expect(formatCpu(16.39, 32), '16.4/32');
+      expect(formatRamGb(56000000), '0.06');
+      expect(formatRamGb(1250000000), '1.25');
+      live.cpuCapacity = 2.5;
+      final lines = render();
+      expect(lines[1], contains('CPU 1.6/2.5'));
+      expect(lines[3], contains('1.4/2.5'));
+      expect(lines.join(), isNot(contains('MiB')));
+    });
+
     test('slot order, file assignments, process samples and coordinator-inclusive totals', () {
       final lines = render();
       expect(lines.first, contains('✗ 1'));
-      expect(lines[1], contains('Total CPU 160%  RSS 350 MiB'));
-      expect(lines[3], matches('w01 navigation_test.dart.*7/18 +11 +140% +200 +400ms'));
-      expect(lines[4], matches('w02 checkout_page_test.dart.*7/18 +11 +10% +80 +12.0s'));
-      expect(lines[5], matches('w03 parked +0 +0% +20'));
+      expect(lines[1], contains('Total CPU 1.6/32  RSS 0.37 GB'));
+      expect(lines[3], matches('w01 navigation_test.dart.*7/18 +11 +1[.]4/32 +0[.]21 +400ms'));
+      expect(lines[4], matches('w02 checkout_page_test.dart.*7/18 +11 +0[.]1/32 +0[.]08 +12.0s'));
+      expect(lines[5], matches('w03 parked +0 +0[.]0/32 +0[.]02'));
       expect(lines[6], matches('w04 off +0 +— +—'));
       expect(lines[7], matches('w05 idle +0 +— +—'));
       expect(lines.last, contains('! w02  12.0s  Checkout Page'));
@@ -225,8 +237,8 @@ void main() {
       live.running[7] = live.running[3]!;
       live.batchLeft.addAll({3: 1, 7: 2});
       final lines = render();
-      expect(lines[3], matches('7/18 +2 +140%'));
-      expect(lines[4], matches('7/18 +1 +10%'));
+      expect(lines[3], matches('7/18 +2 +1[.]4/32'));
+      expect(lines[4], matches('7/18 +1 +0[.]1/32'));
     });
 
     test('replacing a process keeps the slot and drops stale per-process usage', () {
@@ -248,7 +260,7 @@ void main() {
         expect(lines[2], contains('T/s'));
         expect(lines[3], contains('╺'));
         expect(lines[3].indexOf('━'), lines[2].indexOf('DONE'));
-        expect(lines[3].indexOf('200'), lines[2].indexOf('MiB'));
+        expect(lines[3].indexOf('0.21') + 2, lines[2].indexOf('GB'));
         expect(lines[3].length, width);
       }
       expect(render()[3], contains('━━━━────────'));

@@ -309,19 +309,19 @@ Future<int> _runOnce(Options options, StatusLine status) async {
     final cpuMs = results.values.fold<int>(0, (sum, r) => sum + (r.cpuMs ?? 0));
     if (cpuMs > 0) {
       final testsMs = phases['tests'] ?? 0;
-      final cores = availableProcessors();
+      final cores = availableCpuCapacity();
       final utilization = testsMs > 0 && testMs > 0
-          ? ' (${(cpuMs / testsMs).toStringAsFixed(1)} / $cores cores, ${(cpuMs * 100 / testMs).round()}% of worker time)'
+          ? ' (${formatCpu(cpuMs / testsMs, cores)} cores, ${(cpuMs * 100 / testMs).round()}% of worker time)'
           : '';
       stdout.writeln('  ${'sum of test cpu'.padRight(18)} ${cpuMs}ms$utilization');
     }
     if (resourceMonitor != null && resourceMonitor.samples.isNotEmpty) {
-      final cores = availableProcessors();
-      final peakGb = (resourceMonitor.peakRssBytes / (1024 * 1024 * 1024)).toStringAsFixed(2);
+      final cores = resourceMonitor.cpuCapacity;
+      final peakGb = formatRamGb(resourceMonitor.peakRssBytes);
       stdout.writeln(
-        '  ${'worker cpu'.padRight(18)} avg ${resourceMonitor.avgCpuCores.toStringAsFixed(1)} / $cores cores (peak ${resourceMonitor.peakCpuCores.toStringAsFixed(1)})',
+        '  ${'worker cpu'.padRight(18)} avg ${formatCpu(resourceMonitor.avgCpuCores, cores)} cores (peak ${formatCpu(resourceMonitor.peakCpuCores, cores)})',
       );
-      stdout.writeln('  ${'peak worker ram'.padRight(18)} ${peakGb}GB');
+      stdout.writeln('  ${'peak worker ram'.padRight(18)} $peakGb GB');
     }
     stdout.writeln('  ${'total'.padRight(18)} ${total.elapsedMilliseconds}ms');
     // A hook that runs every time, like for a changed environment variable.
