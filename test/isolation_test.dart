@@ -374,6 +374,75 @@ void main() {
   test('case 1', () => expect(true, isTrue));
 }
 ''');
+
+    // 17. Group-scoped tearDownAll across sibling and nested groups.
+    writeTest('group_teardown_all_test.dart', '''
+import 'dart:io';
+import 'package:test/test.dart';
+
+void main() {
+  void record(String event) {
+    File('.group_lifecycle').writeAsStringSync('\$event\\n', mode: FileMode.append);
+  }
+
+  var registered = false;
+
+  group('outer', () {
+    setUpAll(() {
+      record('outer:setUpAll');
+    });
+    tearDownAll(() {
+      record('outer:tearDownAll');
+    });
+
+    group('innerA', () {
+      setUpAll(() {
+        record('innerA:setUpAll');
+        expect(registered, isFalse);
+        registered = true;
+        addTearDown(() {
+          record('innerA:addTearDown');
+        });
+      });
+      tearDownAll(() {
+        record('innerA:tearDownAll');
+        registered = false;
+      });
+
+      test('a1', () {
+        record('innerA:a1');
+        expect(registered, isTrue);
+      });
+      test('a2', () {
+        record('innerA:a2');
+        expect(registered, isTrue);
+      });
+    });
+
+    group('innerB', () {
+      setUp(() {
+        expect(registered, isFalse, reason: 'innerA tearDownAll must run before innerB setUp');
+        registered = true;
+      });
+      tearDown(() {
+        registered = false;
+      });
+      setUpAll(() {
+        record('innerB:setUpAll');
+        expect(registered, isFalse, reason: 'innerA tearDownAll must run before innerB setUpAll');
+      });
+      tearDownAll(() {
+        record('innerB:tearDownAll');
+      });
+
+      test('b1', () {
+        record('innerB:b1');
+        expect(registered, isTrue);
+      });
+    });
+  });
+}
+''');
   });
 
   Future<RunOutcome> runHottest(List<String> args) => fixture.run(args);
@@ -646,5 +715,45 @@ void main() {
     expect(run.tests.keys, ['case 0']);
     expect(run.tests['case 0'], (result: 'failure', skipped: false));
     expect(run.stdout, contains('did not declare'));
+  });
+
+  test('group tearDownAll runs when leaving a group before the next sibling group (--isolation=file)', () async {
+    final log = File('$projectRoot/.group_lifecycle');
+    if (log.existsSync()) {
+      log.deleteSync();
+    }
+    final run = await runHottest(['--isolation=file', '--workers=1', 'test/group_teardown_all_test.dart']);
+    expect(run.exitCode, 0, reason: run.combined);
+    expect(run.tests.values, everyElement((result: 'success', skipped: false)));
+    expect(run.tests, hasLength(3));
+
+    final events = log.readAsLinesSync();
+    expect(events, [
+      'outer:setUpAll',
+      'innerA:setUpAll',
+      'innerA:a1',
+      'innerA:a2',
+      'innerA:addTearDown',
+      'innerA:tearDownAll',
+      'innerB:setUpAll',
+      'innerB:b1',
+      'innerB:tearDownAll',
+      'outer:tearDownAll',
+    ]);
+  });
+
+  test('group tearDownAll still runs cleanly under default per-test isolation', () async {
+    final log = File('$projectRoot/.group_lifecycle');
+    if (log.existsSync()) {
+      log.deleteSync();
+    }
+    final run = await runHottest(['--workers=1', 'test/group_teardown_all_test.dart']);
+    expect(run.exitCode, 0, reason: run.combined);
+    expect(run.tests.values, everyElement((result: 'success', skipped: false)));
+    expect(run.tests, hasLength(3));
+    final events = log.readAsLinesSync();
+    expect(events.where((e) => e == 'outer:tearDownAll'), hasLength(3));
+    expect(events.where((e) => e == 'innerA:tearDownAll'), hasLength(2));
+    expect(events.where((e) => e == 'innerB:tearDownAll'), hasLength(1));
   });
 }
