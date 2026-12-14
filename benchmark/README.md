@@ -5,7 +5,8 @@ Every number hottest publishes comes from these scripts, and anyone can run them
 ```bash
 dart benchmark/prepare.dart --flutter-root=<flutter sdk>
 dart benchmark/run.dart --flutter-root=<flutter sdk> [--fixtures=go_router,bloc] \
-  [--scenarios=warm,edit,cold,watch,cached|none] [--runs=5] [--concurrency=8|default] [--ci]
+  [--scenarios=warm,edit,cold,watch,cached|none] [--runs=3] [--concurrency=default|8] [--ci] \
+  [--isolation=file|test] [--official-from=benchmark/results/<time>,...]
 ```
 
 `prepare.dart` clones each fixture of [fixtures.json](fixtures.json) at its pinned commit into `benchmark/.fixtures` and runs `pub get` with the fixture's SDK.
@@ -17,6 +18,11 @@ The others run on `--flutter-root`.
 The `flutter` fixture is the framework's own suite, `packages/flutter/test` of the SDK, at the SDK's commit.
 `run.dart` writes `benchmark/results/<time>/results.json` with every sample, the machine, the SDK version and the hottest commit, and the full output of every run to `logs/`.
 
+`--isolation` is the mode hottest runs in, `file` by default.
+Which one is faster depends on the suite, so hottest publishes both: run the script once per mode, so neither sees the caches and timings of the other.
+`--official-from` takes the `flutter test` numbers from the results of earlier runs and times only hottest.
+hottest's outcomes are still compared with the `flutter test` report of those runs, test by test, and the script stops when they come from another CPU, Flutter version, commit or parallelism.
+
 ## Three numbers
 
 hottest publishes three comparisons, each for its own question.
@@ -25,10 +31,10 @@ hottest publishes three comparisons, each for its own question.
 | --- | --- | --- |
 | **Developer machine** | `--concurrency=default` | How long does a human or an agent wait for `flutter test` against `hottest`, as both come? |
 | **CI server** | `--ci --concurrency=default --scenarios=cold,cached` | How long does a CI job take? |
-| **Same parallelism** | `--concurrency=8` | Which runner is faster with the same processes? hottest compares its own changes with this one. |
+| **Same parallelism** | `--concurrency=8` | Which runner is faster with the same processes? |
 
 - **Default parallelism.** Without a flag `flutter test` and `dart test` run half the logical CPUs at once.
-  hottest starts 3 workers per 4 CPUs it may use, also in a container that limits them, and 4 under `--watch`.
+  hottest starts up to 3 workers per 4 available CPUs and adjusts to CPU and memory use. Watch mode starts up to 4.
   The results record the default of `flutter test` and the workers of every hottest run.
 - **Same parallelism.** `flutter test --concurrency=N` and `dart test --concurrency=N` run against `hottest --workers=N`.
   Anyone can pick another N, a smaller one makes `flutter test` look better on a big machine.
@@ -55,7 +61,10 @@ Without them those tests fail, and the package has no valid sample on that machi
 ## Rules
 
 - **Same SDK.** Both runners use the fixture's Flutter SDK, also for `pub get`: the version the project pins, or the one given with `--flutter-root`.
-- **Same parallelism, or each its default.** See [Three numbers](#three-numbers), `--concurrency=8` when not given.
+- **Same parallelism, or each its default.** Without `--concurrency`, each runner uses its own default. See [Three numbers](#three-numbers).
+- **Patched tests, the same for both.** `--isolation=test` runs every test in a fresh isolate or engine, so a test that passes only after the tests before it fails there.
+  `prepare.dart` applies `patches/<fixture>.patch` after the checkout, which fixes such tests, and both runners run the patched suite.
+  See [Patches](#patches).
 - **Same tests, same result.** A first run of each runner is discarded.
   Both write a JSON report of it, and the outcome of every test must be the same in both, by file and name.
   Otherwise every sample of the fixture is invalid, and the results list the tests that differ.
@@ -67,11 +76,30 @@ Without them those tests fail, and the package has no valid sample on that machi
   Without it, Flutter's golden comparator would skip its comparisons under hottest.
 - **Skia Gold from a local cache.** For the `flutter` fixture, [gold_cache.dart](gold_cache.dart) answers the requests of Flutter's golden comparator, for both runners alike.
   See [Skia Gold](#skia-gold).
-- **Interleaved.** Each round runs both runners, the order flips every round, so thermal and cache drift hits both alike.
+- **Interleaved.** Each round runs both runners, the order flips every round, so thermal and cache drift hits both alike. With `--official-from` only hottest runs.
 - **Nothing in the background.** Before each run the script waits until no `flutter_tester`, `frontend_server`, `flutter_tools` or hottest process is left, also the package kernels hottest compiles after it exited.
 - **An awake machine.** On macOS the benchmark keeps the Mac awake with `caffeinate`. A Mac with its lid closed sleeps anyway and runs only in short wakes, so after every sample the benchmark reads the power log, `pmset -g log`. A sample during which the Mac slept runs again, up to three times, and the results keep it under `slept_trials`.
 - **A fresh hottest cache.** `XDG_CACHE_HOME` points into the results folder, so `~/.cache/hottest` of the machine is never read.
-- **Medians**, with min, max and every sample in the results.
+- **Medians.** The default is three timed trials per scenario, after a separate reference check. The results include the minimum, maximum and every sample.
+
+[Individual measurements for the README](samples.csv) include the saved Flutter baselines and both hottest isolation modes.
+The `source` column identifies the local results directory or GitHub Actions run. Only rows with `included=yes` contribute to the medians.
+The ten Apple M1 Max rows have `included=no` because each mode ran once per app. All ten runs passed and used cached compilation and assets.
+
+## Patches
+
+A test that passes only because an earlier test of its file left something behind, like an initialized cache, a test binding or locale data, fails when it runs alone.
+`flutter test` and `--isolation=file` run a file's tests in one isolate, `--isolation=test` each test in its own, see [the README](../README.md#finding-order-dependent-tests-with---isolationtest).
+To measure `--isolation=test` on the whole suite, the benchmark fixes such tests: [patches/](patches) holds one patch per fixture, made with `git diff -- test`, which changes only test code and makes each test set up what it needs.
+Both runners use the same patched tests.
+
+In lotti, screenshot helpers in other files can load app fonts into a worker before the goal card tests run.
+Two layout tests now load the app fonts themselves and use widths measured with those fonts.
+This preserves the layout assertions in both isolation modes without enabling `--isolate-fonts` for the whole suite.
+
+On Windows, `prepare.dart` also applies `patches/<fixture>.windows.patch` after the shared patch.
+Plezy uses native path separators, retries a loopback send when the socket is busy and waits for image decoding before checking the backdrop.
+Wger allows three minutes for the log rotation test to flush 4,000 writes. The write count and size checks stay the same.
 
 ## Scenarios
 
@@ -103,7 +131,7 @@ On a machine without the cache, the first reference run takes longer while it fi
 
 ## Known limits
 
-- hottest runs every file in a fresh engine of its own inside a warm worker, `flutter test` in a process of its own.
+- hottest runs every file, or with `--isolation=test` every test, in a fresh engine of its own inside a warm worker, `flutter test` every file in a process of its own.
 - `cold` is slower with hottest: it compiles one entrypoint with every test file and caches the package kernels, which pays off from the second run on.
 - hottest declares every file more often than `flutter test`: once in the worker to learn its tests, and again in the engine that runs them.
   A file that installs another binding than the default one declares a third time, alone in a fresh engine.

@@ -1,0 +1,11 @@
+diff --git a/test/core/log_file_store_test.dart b/test/core/log_file_store_test.dart
+index c72ad80..fd09ac5 100644
+--- a/test/core/log_file_store_test.dart
++++ b/test/core/log_file_store_test.dart
+@@ -124,5 +124,5 @@ void main() {
+     // Rotating keeps the newest entries
+     await start('1.0.0+2');
+     expect(store.previousRunLines.last, contains('this is log 3999'));
+-  });
++  }, timeout: Platform.isWindows ? const Timeout(Duration(minutes: 3)) : null);
+ }

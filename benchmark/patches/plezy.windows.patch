@@ -1,0 +1,170 @@
+diff --git a/test/scripts/upload_symbols_test.dart b/test/scripts/upload_symbols_test.dart
+index 98e4058..7888dd9 100644
+--- a/test/scripts/upload_symbols_test.dart
++++ b/test/scripts/upload_symbols_test.dart
+@@ -61,7 +61,7 @@ void main() {
+   late Set<String> unaccepted;
+ 
+   File put(String relative, List<int> bytes, {String info = 'debug, symtab, unwind'}) {
+-    final file = File(path.join(repository.path, relative));
++    final file = File(path.normalize(path.join(repository.path, relative)));
+     file.parent.createSync(recursive: true);
+     file.writeAsBytesSync(bytes);
+     features[file.path] = info;
+@@ -88,7 +88,7 @@ void main() {
+         jsonEncode({
+           'type': typeOf(file.path),
+           'is_usable': !packaged,
+-          'features': features[file.path] ?? 'none',
++          'features': features[path.normalize(file.path)] ?? 'none',
+           'variants': [
+             {'debug_id': id, 'code_id': null, 'arch': machine == 62 ? 'x86_64' : 'arm64'},
+           ],
+@@ -154,7 +154,7 @@ void main() {
+ 
+   // Extracted debug files are registered like any other fixture file.
+   String extracted(String asset, String name, {String info = 'debug, symtab, unwind'}) {
+-    final file = path.join(repository.path, 'build/symbols/mpv-build', path.withoutExtension(asset), name);
++    final file = path.normalize(path.join(repository.path, 'build/symbols/mpv-build', path.withoutExtension(asset), name));
+     features[file] = info;
+     return file;
+   }
+@@ -244,11 +244,11 @@ void main() {
+     final selected = await plan();
+     expect(selected.native.map((a) => path.basename(a.file.path)).toList()..sort(), ['libapp.so', 'libmpv.so']);
+     expect(
+-      selected.native.singleWhere((a) => path.basename(a.file.path) == 'libmpv.so').file.path,
+-      path.join(
++      path.normalize(selected.native.singleWhere((a) => path.basename(a.file.path) == 'libmpv.so').file.path),
++      path.normalize(path.join(
+         repository.path,
+         'build/app/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib/arm64-v8a/libmpv.so',
+-      ),
++      )),
+     );
+     expect(selected.dart.map((a) => a.variants.single.debugId), [fixtureDebugId(1)]);
+   });
+@@ -278,7 +278,7 @@ void main() {
+     put('debug-info/android-apk/obfuscation.map.json', utf8.encode('["Original","a"]'));
+     final selected = await plan('android-apk');
+     expect(selected.native.expand((a) => a.variants).map((v) => v.arch).toSet(), {'arm64'});
+-    expect(selected.dart.single.file.parent.path, path.join(repository.path, 'debug-info/android-apk'));
++    expect(selected.dart.single.file.parent.path, path.join(repository.path, 'debug-info', 'android-apk'));
+   });
+ 
+   test('desktop release roots and Dart files isolate the requested architecture', () async {
+@@ -561,7 +561,7 @@ void main() {
+     final engine = put('$merged/libflutter.so', elf(60));
+     final selected = await plan();
+     final flutter = selected.native.singleWhere((a) => path.basename(a.file.path) == 'libflutter.so');
+-    expect(flutter.file.path, engine.path);
++    expect(path.normalize(flutter.file.path), engine.path);
+     expect(flutter.features, contains('debug'));
+     expect(downloads, isEmpty);
+   });
+@@ -596,9 +596,9 @@ void main() {
+     final selected = await plan('windows-x64');
+     final pdbs = selected.native.where((a) => a.type == 'pdb').map((a) => a.file.path).toSet();
+     expect(pdbs, {
+-      path.join(repository.path, 'build/windows/x64/link-artifacts/Release/plezy.pdb'),
+-      path.join(repository.path, 'build/windows/x64/plugins/window_manager/Release/window_manager_plugin.pdb'),
+-      path.join(repository.path, 'windows/flutter/ephemeral/flutter_windows.dll.pdb'),
++      path.normalize(path.join(repository.path, 'build/windows/x64/link-artifacts/Release/plezy.pdb')),
++      path.normalize(path.join(repository.path, 'build/windows/x64/plugins/window_manager/Release/window_manager_plugin.pdb')),
++      path.normalize(path.join(repository.path, 'windows/flutter/ephemeral/flutter_windows.dll.pdb')),
+       libmpv,
+     });
+     // Each PDB rides with, not instead of, its binary's unwind information.
+diff --git a/test/services/download_manager_service_test.dart b/test/services/download_manager_service_test.dart
+index ead491f..a84d7c7 100644
+--- a/test/services/download_manager_service_test.dart
++++ b/test/services/download_manager_service_test.dart
+@@ -355,7 +355,7 @@ void main() {
+ 
+       final complete = await db.getDownloadedMedia('srv:item-1');
+       expect(complete?.status, DownloadStatus.completed.index);
+-      expect(complete?.storedPartPaths, ['downloads/Movies/M/M.mkv', 'downloads/Movies/M/M - part2.mkv']);
++      expect(complete?.storedPartPaths, [p.normalize('downloads/Movies/M/M.mkv'), p.normalize('downloads/Movies/M/M - part2.mkv')]);
+       final incomplete = await db.getDownloadedMedia('srv:item-2');
+       expect(incomplete?.status, DownloadStatus.queued.index, reason: 'not completed while a file is missing');
+       expect(incomplete?.nextMissingPartIndex, 1, reason: 'the stored first file is kept for the resume');
+diff --git a/test/services/downloaded_video_source_test.dart b/test/services/downloaded_video_source_test.dart
+index a8c5b6a..0eee2e8 100644
+--- a/test/services/downloaded_video_source_test.dart
++++ b/test/services/downloaded_video_source_test.dart
+@@ -2,6 +2,7 @@ import 'dart:io';
+ 
+ import 'package:drift/native.dart';
+ import 'package:flutter_test/flutter_test.dart';
++import 'package:path/path.dart' as p;
+ import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+ import 'package:plezy/database/app_database.dart';
+ import 'package:plezy/database/download_operations.dart';
+@@ -106,7 +107,7 @@ void main() {
+     });
+ 
+     test('a present file resolves to its absolute path', () async {
+-      final video = File('${tmpRoot.path}/movie-1.mkv');
++      final video = File(p.join(tmpRoot.path, 'movie-1.mkv'));
+       await video.writeAsBytes(const <int>[0]);
+       final row = await completedRow(video.path);
+ 
+@@ -119,7 +120,7 @@ void main() {
+   group('stacked files', () {
+     Future<List<File>> writeFiles(List<String> names) async {
+       return [
+-        for (final name in names) await File('${tmpRoot.path}/$name').writeAsBytes(const <int>[0]),
++        for (final name in names) await File(p.join(tmpRoot.path, name)).writeAsBytes(const <int>[0]),
+       ];
+     }
+ 
+diff --git a/test/services/jellyfin_lan_discovery_service_test.dart b/test/services/jellyfin_lan_discovery_service_test.dart
+index 64f28ca..e6ebc32 100644
+--- a/test/services/jellyfin_lan_discovery_service_test.dart
++++ b/test/services/jellyfin_lan_discovery_service_test.dart
+@@ -95,8 +95,10 @@ void main() {
+       );
+ 
+       try {
+-        sender.send(utf8.encode('one'), InternetAddress.loopbackIPv4, receiver.port);
+-        sender.send(utf8.encode('two'), InternetAddress.loopbackIPv4, receiver.port);
++        for (final message in ['one', 'two']) {
++          final packet = utf8.encode(message);
++          await _waitFor(() => sender.send(packet, InternetAddress.loopbackIPv4, receiver.port) == packet.length);
++        }
+ 
+         await _waitFor(() => received.length >= 2);
+ 
+diff --git a/test/widgets/cycling_media_backdrop_test.dart b/test/widgets/cycling_media_backdrop_test.dart
+index e29d5f7..b096e29 100644
+--- a/test/widgets/cycling_media_backdrop_test.dart
++++ b/test/widgets/cycling_media_backdrop_test.dart
+@@ -431,15 +431,22 @@ void main() {
+         ),
+       ),
+     );
+-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+-    await tester.pump();
+-    await tester.pump();
++    Future<void> waitForBackdrop(String path) async {
++      for (var attempt = 0; attempt < 100; attempt++) {
++        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
++        await tester.pump();
++        final images = tester.widgetList<Image>(find.byType(Image));
++        if (images.isNotEmpty && pathForProvider(images.last.image) == path &&
++            tester.widgetList<RawImage>(find.byType(RawImage)).last.image != null) return;
++      }
++      fail('Backdrop did not decode: $path');
++    }
++
++    await waitForBackdrop(first.path);
+     expect(renderedFilePaths(tester), [first.path]);
+ 
+     await tester.pump(const Duration(seconds: 10));
+-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+-    await tester.pump();
+-    await tester.pump();
++    await waitForBackdrop(second.path);
+     expect(renderedFilePaths(tester).last, second.path);
+ 
+     await tester.pumpWidget(const SizedBox.shrink());

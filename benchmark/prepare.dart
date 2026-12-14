@@ -42,6 +42,25 @@ Future<void> main(List<String> arguments) async {
       if (fixture['submodules'] == true) {
         await _run(['git', '-C', checkout, 'submodule', 'update', '--init', '--recursive']);
       }
+      // Apply shared fixes first. A checkout may already have the shared
+      // patch from an earlier run without the platform-specific fixes.
+      for (final patch in [
+        File('$benchmarkDir/patches/$name.patch'),
+        File('$benchmarkDir/patches/$name.${Platform.operatingSystem}.patch'),
+      ]) {
+        if (!patch.existsSync()) continue;
+        final applied = await Process.run('git', [
+          '-C',
+          checkout,
+          'apply',
+          '--reverse',
+          '--check',
+          patch.absolute.path,
+        ]);
+        if (applied.exitCode != 0) {
+          await _run(['git', '-C', checkout, 'apply', patch.absolute.path]);
+        }
+      }
       root = '$checkout/${fixture['path']}';
     }
     final pub = fixture['dart'] == true ? '$flutterRoot/bin/dart' : '$flutterRoot/bin/flutter';

@@ -17,7 +17,7 @@
 
 Most of the time spent waiting on `flutter test` has nothing to do with your assertions. The runner boots a fresh `flutter_tester` process for every file, recompiles packages that did not change, re-bundles unchanged assets, and lets a single slow test file stall the rest of your CPU.
 
-`hottest` is a drop-in replacement for `flutter test` and `dart test` that cuts out that overhead without touching your tests or `pubspec.yaml`. Across real open-source Flutter apps, reruns finish **3–4× faster**, and on a 50,000-test suite like `lotti`, a 25-minute run drops to **about 2 minutes**.
+`hottest` is a drop-in replacement for `flutter test` and `dart test` that cuts out that overhead without touching your tests or `pubspec.yaml`. On lotti’s 49,761-test suite, a warm rerun on an M5 Max took **93.7 s with file isolation** and **188.7 s with test isolation**, compared with 1,550.1 s for `flutter test`.
 
 ```bash
 # macOS & Linux
@@ -41,83 +41,98 @@ hottest --watch --name="checkout"   # fast loop on matching tests
 
 ## Real apps, real numbers
 
-Micro-benchmarks are easy to game, so we measured `hottest` against `flutter test` on **five open-source Flutter apps** ranging from 2,200 to 49,761 tests, each on its own pinned Flutter version. A run only counts when every test passes and both runners produce the exact same result, test by test. ([benchmark/](benchmark/README.md) has the scripts and rules to reproduce it.)
+`hottest` runs each file in a fresh engine by default. With `--isolation=test`, every test gets a fresh engine and tests in the same file can run in parallel.
+Both modes adjust worker counts automatically.
 
-- **One line changed:** a function added to the app's most-imported library file, then the whole suite (the edit-and-test loop).
-- **Warm:** nothing changed since the last run (the rerun before a commit).
-- **Cold:** a fresh checkout with no `build/` folder and no `hottest` caches.
+On an **M5 Max**, file isolation had the lower median after an edit on lotti and plezy. Test isolation had the lower median on zulip, mhabit and wger.
+On **GitHub Actions** with a restored cache, file isolation had the lower median on all 4 apps.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="doc/benchmark-dark.png">
-  <img alt="Bar chart of flutter test vs. hottest. After changing one line on an Apple M5 Max: lotti 26 min to 118 s (13.1x), plezy 4.5x, zulip 2.6x, mhabit 3.1x, wger 3.8x. On GitHub Actions with a cache: plezy 29 min to 4 min 50 s (6.1x), zulip 2.0x, wger 5.6x." src="doc/benchmark-light.png">
+  <img alt="Time to run each app with flutter test, hottest file isolation and hottest test isolation. The tables below give times and speedups for both modes." src="doc/benchmark-light.png">
 </picture>
 
-After an edit, `hottest` recompiles only the libraries the change reaches and feeds the tests to warm workers, instead of a new process per file.
-A completely cold run still has to compile the suite from scratch, so expect a more modest **1.2–2.7×** speedup there.
-On CI, caching `~/.cache/hottest` between jobs lets a run start where the previous one left off (see [On CI, with a cache](#on-ci-with-a-cache)).
-
 <details>
-<summary><strong>All numbers: M1 Max, cold runs, Blacksmith runners</strong></summary>
+<summary><strong>All times, speedups and methodology</strong></summary>
 
-### One line changed (`flutter test` → `hottest`)
+The lower hottest median in each row is **bold**. Speedups compare the median `flutter test` time with each hottest median using unrounded times. Small differences can fall within run-to-run variation.
 
-| App | Edited file | M5 Max |
-| --- | --- | ---: |
-| lotti | `lib/features/design_system/theme/design_tokens.dart` | 1540 s → **118 s** · **13.1×** |
-| plezy | `lib/services/settings_service.dart` | 128 s → **28 s** · **4.5×** |
-| zulip | `lib/api/model/model.dart` | 30 s → **12 s** · **2.6×** |
-| mhabit | `lib/common/consts.dart` | 62 s → **20 s** · **3.1×** |
-| wger | `lib/core/consts.dart` | 41 s → **11 s** · **3.8×** |
+### Apple M5 Max
 
-*Median of 2 runs (`lotti` 1 run) on hottest `b936985`, the `edit` scenario of [benchmark/run.dart](benchmark/run.dart).*
+**One line changed.** Add a function to the listed library, then rerun the whole suite.
 
-### On a developer machine (`flutter test` → `hottest`)
+| App | Edited file | `flutter test` | `hottest` file | `hottest` test |
+| --- | --- | ---: | ---: | ---: |
+| [lotti](https://github.com/matthiasn/lotti/tree/f2218ea93bae09d4c79080db3abd27542aedf8c9) | `lib/features/design_system/theme/design_tokens.dart` | 1,573.6 s | **97.9 s · 16.1×** | 209.8 s · 7.5× |
+| [plezy](https://github.com/edde746/plezy/tree/b3d4e66da12e340c8653c777f85aef5bb777ad97) | `lib/services/settings_service.dart` | 136.5 s | **26.4 s · 5.2×** | 26.8 s · 5.1× |
+| [zulip](https://github.com/zulip/zulip-flutter/tree/c0bbf7621cd2ecd56e042f1af72e968fc5d5b39f) | `lib/api/model/model.dart` | 29.8 s | 14.3 s · 2.1× | **12.7 s · 2.3×** |
+| [mhabit](https://github.com/FriesI23/mhabit/tree/d54493c59eceae4aca8f9f585a41c2189c910aa9) | `lib/common/consts.dart` | 61.1 s | 22.9 s · 2.7× | **20.9 s · 2.9×** |
+| [wger](https://github.com/wger-project/flutter/tree/6fc01581fbafce0d3333935ed817c64595863421) | `lib/core/consts.dart` | 39.6 s | 12.1 s · 3.3× | **10.6 s · 3.7×** |
 
-| App | Tests | M5 Max, warm | M5 Max, cold | M1 Max, warm | M1 Max, cold |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [lotti](https://github.com/matthiasn/lotti) | 49,761 | 1473 s → **126 s** · **11.7×** | | 3094 s → **247 s** · **12.5×** | 3499 s → 2209 s · 1.6× |
-| [plezy](https://github.com/edde746/plezy) | 8,511 | 122 s → **48 s** · **2.6×** | 140 s → 116 s · 1.2× | 237 s → **47 s** · **5.1×** | 266 s → 162 s · 1.6× |
-| [zulip](https://github.com/zulip/zulip-flutter) | 3,925 | 29 s → **11 s** · **2.7×** | 37 s → 23 s · 1.6× | 53 s → **17 s** · **3.1×** | 64 s → 34 s · 1.9× |
-| [mhabit](https://github.com/FriesI23/mhabit) | 2,669 | 60 s → **17 s** · **3.6×** | 72 s → 55 s · 1.3× | 115 s → **32 s** · **3.6×** | 132 s → 87 s · 1.5× |
-| [wger](https://github.com/wger-project/flutter) | 2,200 | 42 s → **8.7 s** · **4.8×** | 51 s → 21 s · 2.4× | 76 s → **15 s** · **5.1×** | 89 s → 33 s · 2.7× |
-| **All but lotti** | | **3.0×** | 1.4× | **4.4×** | 1.8× |
+**Warm.** Run the suite again without changing the source.
 
-### On CI (`flutter test` → `hottest`)
-
-Caching `~/.cache/hottest` between jobs lets CI start where the previous run left off, even on constrained 2-vCPU GitHub Actions runners (where `flutter test` runs one file at a time by default):
-
-| App | Blacksmith 16 vCPU, cached | Blacksmith 16 vCPU, cold | Blacksmith 4 vCPU, cached | Blacksmith 4 vCPU, cold | GitHub Actions, cached | GitHub Actions, cold |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| plezy | 154 s → **56 s** · **2.7×** | 217 s → 129 s · 1.7× | 399 s → **149 s** · **2.7×** | 402 s → 150 s · 2.7× | 1767 s → **290 s** · **6.1×** | |
-| zulip | 39 s → **19 s** · **2.0×** | 48 s → 31 s · 1.6× | 90 s → **34 s** · **2.7×** | 91 s → 52 s · 1.7× | 325 s → **161 s** · **2.0×** | 316 s → 158 s · 2.0× |
-| mhabit | | | 177 s → **68 s** · **2.6×** | 168 s → 79 s · 2.1× | | |
-| wger | 50 s → **11 s** · **4.4×** | 71 s → 27 s · 2.6× | 110 s → **24 s** · **4.5×** | 110 s → 33 s · 3.3× | 553 s → **99 s** · **5.6×** | 541 s → 112 s · 4.8× |
-
-*(Empty cells and `lotti` on CI are still being measured; see [On CI, with a cache](#on-ci-with-a-cache) for the caching setup.)*
-
-</details>
-
-<details>
-<summary><strong>Same-parallelism numbers (tuned <code>--concurrency=N</code> vs <code>--workers=N</code>) &amp; methodology</strong></summary>
-
-By default, `flutter test` uses half your logical CPUs while `hottest` uses 3 workers per 4 CPUs. Even when both runners are given **all N logical CPUs**, `hottest` stays **2.2–3.8× faster** on warm reruns (and **13.6–14.7×** on `lotti`):
-
-| App | M5 Max (N = 18), warm | M5 Max (N = 18), cold | M1 Max (N = 10), warm | M1 Max (N = 10), cold |
+| App | Tests | `flutter test` | `hottest` file | `hottest` test |
 | --- | ---: | ---: | ---: | ---: |
-| lotti | 1529 s → **112 s** · **13.6×** | 1752 s → 1504 s · 1.2× | 3032 s → **207 s** · **14.7×** | 3418 s → 2242 s · 1.5× |
-| plezy | 106 s → **38 s** · **2.8×** | 125 s → 116 s · 1.1× | 177 s → **47 s** · **3.8×** | 216 s → 150 s · 1.4× |
-| zulip | 29 s → **13 s** · **2.2×** | 37 s → 23 s · 1.6× | 45 s → **18 s** · **2.5×** | 56 s → 31 s · 1.8× |
-| mhabit | 54 s → **19 s** · **2.9×** | 68 s → 58 s · 1.2× | 91 s → **35 s** · **2.6×** | 110 s → 89 s · 1.2× |
-| wger | to come | 43 s → 19 s · 2.2× | 56 s → **17 s** · **3.2×** | 72 s → 34 s · 2.2× |
-| **All but lotti** | to come | 1.3× | **3.2×** | 1.5× |
+| [lotti](https://github.com/matthiasn/lotti/tree/f2218ea93bae09d4c79080db3abd27542aedf8c9) | 49,761 | 1,550.1 s | **93.7 s · 16.5×** | 188.7 s · 8.2× |
+| [plezy](https://github.com/edde746/plezy/tree/b3d4e66da12e340c8653c777f85aef5bb777ad97) | 8,511 | 126.8 s | 21.9 s · 5.8× | **21.5 s · 5.9×** |
+| [zulip](https://github.com/zulip/zulip-flutter/tree/c0bbf7621cd2ecd56e042f1af72e968fc5d5b39f) | 3,925 | 29.5 s | 12.8 s · 2.3× | **11.1 s · 2.7×** |
+| [mhabit](https://github.com/FriesI23/mhabit/tree/d54493c59eceae4aca8f9f585a41c2189c910aa9) | 2,669 | 60.5 s | 20.2 s · 3.0× | **18.3 s · 3.3×** |
+| [wger](https://github.com/wger-project/flutter/tree/6fc01581fbafce0d3333935ed817c64595863421) | 2,200 | 38.9 s | 9.9 s · 3.9× | **8.6 s · 4.5×** |
 
-*`wger` warm on the M5 Max is still to come (the Mac slept during one sample). Same-parallelism numbers are the median of 2 runs (`lotti` 1 run) on hottest `48268b6`. Default M5 Max numbers are the median of 2 runs (`lotti` cold to come); default M1 Max is 1 run; Blacksmith 16 vCPU is the median of 3 runs; other CI columns are 1 run.*
+**Cold.** Clear build outputs and compilation caches before each run.
 
-- **Machines:** Apple M5 Max (18 logical CPUs, 64 GiB, macOS 26.5), Apple M1 Max (10 logical CPUs, 32 GiB), Blacksmith `blacksmith-16vcpu-ubuntu-2404` and `blacksmith-4vcpu-ubuntu-2404`, GitHub Actions `ubuntu-latest` (2 vCPUs).
-- **hottest commits:** `48268b6` (same parallelism), `7390b4e` (defaults), `1811d4b` (`lotti` on M1 Max), `3964555` (`mhabit` on CI, after fixing a native-library rebuild on Linux).
-- **Apps & Flutter versions:** `lotti@f2218ea` on 3.47.9 (with `--exclude-tags=eval-live`, matching its CI), `plezy@b3d4e66` on 3.47.1, `zulip@c0bbf76` on its pinned commit `a29b620`, `mhabit@d54493c` on 3.47.9, `wger@6fc0158` on 3.50.1, installed via [puro2](https://puro2.phntm.xyz).
-- **Method:** [benchmark/run.dart](benchmark/run.dart), following [benchmark/README.md](benchmark/README.md). Runners alternate with nothing else running, and `hottest` starts from an empty cache directory.
-- **Not included:** apps whose tests already flake under `flutter test` itself.
+| App | Tests | `flutter test` | `hottest` file | `hottest` test |
+| --- | ---: | ---: | ---: | ---: |
+| [lotti](https://github.com/matthiasn/lotti/tree/f2218ea93bae09d4c79080db3abd27542aedf8c9) | 49,761 | 1,770.3 s | **121.6 s · 14.6×** | 231.1 s · 7.7× |
+| [plezy](https://github.com/edde746/plezy/tree/b3d4e66da12e340c8653c777f85aef5bb777ad97) | 8,511 | 151.2 s | 44.1 s · 3.4× | **42.7 s · 3.5×** |
+| [zulip](https://github.com/zulip/zulip-flutter/tree/c0bbf7621cd2ecd56e042f1af72e968fc5d5b39f) | 3,925 | 36.9 s | 19.7 s · 1.9× | **18.9 s · 2.0×** |
+| [mhabit](https://github.com/FriesI23/mhabit/tree/d54493c59eceae4aca8f9f585a41c2189c910aa9) | 2,669 | 72.2 s | 30.7 s · 2.4× | **30.4 s · 2.4×** |
+| [wger](https://github.com/wger-project/flutter/tree/6fc01581fbafce0d3333935ed817c64595863421) | 2,200 | 48.9 s | 20.2 s · 2.4× | **17.0 s · 2.9×** |
+
+### Apple M1 Max
+
+File isolation finished faster on all five apps in a single warm comparison on a 10-core MacBook Pro with 32 GiB of RAM.
+Both modes passed 66,835 tests and skipped 231 across the five suites.
+
+| App | `hottest` file | `hottest` test |
+| --- | ---: | ---: |
+| lotti | **236.925 s** | 603.947 s |
+| plezy | **31.922 s** | 46.332 s |
+| zulip | **19.349 s** | 23.360 s |
+| mhabit | **33.607 s** | 40.282 s |
+| wger | **18.888 s** | 23.952 s |
+
+After warming the caches, we timed file isolation first and test isolation second on [`e208975`](https://github.com/passsy/hottest/commit/e2089751f075c82c9676abd8216e97c052555b09) with default autoscaling and `CI=true`.
+These [single runs](benchmark/samples.csv) are separate from the M5 Max and CI medians.
+
+### GitHub Actions
+
+**Cached.** Keep build outputs and caches but give source files new modification times to simulate a fresh checkout. See [On CI, with a cache](#on-ci-with-a-cache).
+
+| App | Tests | `flutter test` | `hottest` file | `hottest` test |
+| --- | ---: | ---: | ---: | ---: |
+| [plezy](https://github.com/edde746/plezy/tree/b3d4e66da12e340c8653c777f85aef5bb777ad97) | 8,511 | 603.0 s | **83.8 s · 7.2×** | 141.4 s · 4.3× |
+| [zulip](https://github.com/zulip/zulip-flutter/tree/c0bbf7621cd2ecd56e042f1af72e968fc5d5b39f) | 3,925 | 172.6 s | **53.0 s · 3.3×** | 85.4 s · 2.0× |
+| [mhabit](https://github.com/FriesI23/mhabit/tree/d54493c59eceae4aca8f9f585a41c2189c910aa9) | 2,669 | 286.8 s | **80.9 s · 3.5×** | 101.4 s · 2.8× |
+| [wger](https://github.com/wger-project/flutter/tree/6fc01581fbafce0d3333935ed817c64595863421) | 2,200 | 222.1 s | **42.2 s · 5.3×** | 51.4 s · 4.3× |
+
+**Cold.** Start without build outputs or compilation caches.
+
+| App | Tests | `flutter test` | `hottest` file | `hottest` test |
+| --- | ---: | ---: | ---: | ---: |
+| [plezy](https://github.com/edde746/plezy/tree/b3d4e66da12e340c8653c777f85aef5bb777ad97) | 8,511 | 598.8 s | **109.0 s · 5.5×** | 163.4 s · 3.7× |
+| [zulip](https://github.com/zulip/zulip-flutter/tree/c0bbf7621cd2ecd56e042f1af72e968fc5d5b39f) | 3,925 | 175.9 s | **67.4 s · 2.6×** | 105.7 s · 1.7× |
+| [mhabit](https://github.com/FriesI23/mhabit/tree/d54493c59eceae4aca8f9f585a41c2189c910aa9) | 2,669 | 292.2 s | **103.8 s · 2.8×** | 130.3 s · 2.2× |
+| [wger](https://github.com/wger-project/flutter/tree/6fc01581fbafce0d3333935ed817c64595863421) | 2,200 | 227.6 s | **55.3 s · 4.1×** | 68.0 s · 3.3× |
+
+### Methodology for the M5 Max and GitHub Actions medians
+
+- **Machines.** Apple M5 Max with 18 logical CPUs and 64 GiB of RAM, and GitHub Actions `ubuntu-latest` with 4 vCPUs and about 16 GiB. Each CI job matched its baseline CPU model.
+- **Samples.** Median of three timed runs per hottest mode on [`7ed427f`](https://github.com/passsy/hottest/commit/7ed427fb14f72d72ef8315f591cbe949b326a716), with default autoscaling. The December 12, 2026 `flutter test` baselines use two Mac runs per scenario for the four smaller apps and one for lotti and each [CI baseline](https://github.com/passsy/hottest/actions/runs/48985302208).
+- **Validation.** A separate reference run compares test names and outcomes. Timed runs must exit successfully with matching pass and skip counts. The [fixture patches](benchmark/patches/) control test dependencies. Since the baseline, two lotti layout tests have been updated to load app fonts and use corresponding card widths. Their assertions are unchanged.
+- **SDKs.** [Pinned app and Flutter revisions](benchmark/fixtures.json) include lotti on 3.47.9 with `--exclude-tags=eval-live`, plezy on 3.47.1, zulip on `a29b620`, mhabit on 3.47.9 and wger on 3.50.1.
+- **Excluded trials.** One lotti file-mode edit trial failed a speech-playback assertion. The complete three-run set was repeated. The original set is marked `included=no` in the data.
+- **Data.** [Individual timings and worker counts](benchmark/samples.csv) · [Benchmark instructions](benchmark/README.md) · CI runs for [plezy](https://github.com/passsy/hottest/actions/runs/49170297312), [zulip](https://github.com/passsy/hottest/actions/runs/49170300055), [mhabit](https://github.com/passsy/hottest/actions/runs/49170302788), [wger](https://github.com/passsy/hottest/actions/runs/49170305269).
 
 </details>
 

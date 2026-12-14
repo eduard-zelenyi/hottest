@@ -1,0 +1,124 @@
+diff --git a/test/features/goals/ui/goal_progress_card_test.dart b/test/features/goals/ui/goal_progress_card_test.dart
+index 0ffd4e861..9caff7ad0 100644
+--- a/test/features/goals/ui/goal_progress_card_test.dart
++++ b/test/features/goals/ui/goal_progress_card_test.dart
+@@ -1,5 +1,5 @@
+-// These layout assertions use the deterministic Flutter test font.
+-// Bundled screenshot suites load app fonts globally and change their metrics.
++// Pin the app fonts for the two width-sensitive cases so earlier suites
++// loading those fonts cannot shift their breakpoints.
+ @Tags(['skip_very_good_optimization'])
+ library;
+ 
+@@ -41,6 +41,7 @@ import 'package:lotti/widgets/day_indicators/day_track.dart';
+ import 'package:lotti/widgets/misc/linked_scroll_group.dart';
+ import 'package:material_ui/material_ui.dart';
+ 
++import '../../../test_utils/screenshot_harness.dart' show loadAppFonts;
+ import '../../../widget_test_utils.dart';
+ 
+ void main() {
+@@ -4173,10 +4174,11 @@ void main() {
+     testWidgets('a long reading folds the mean under the value before it '
+         'surrenders the corner, and leaves the title row only when neither '
+         'fits', (tester) async {
++      await tester.runAsync(loadAppFonts);
+       // The card width never changes across these three pumps — only the
+       // length of the reading does, which is the trigger the layout is meant
+       // to answer to.
+-      await pumpCard(tester, unit: 'kilograms');
++      await pumpCard(tester, width: 250, unit: 'kilograms');
+       var title = titleRect(tester);
+       var reading = tester.getRect(find.text('92 kilograms'));
+       var average = tester.getRect(find.textContaining('Ø'));
+@@ -4199,7 +4201,7 @@ void main() {
+       // Longer still: no corner left worth pinning to, so the block drops
+       // below and starts on the card's own rail, left of the glyph-indented
+       // identity.
+-      await pumpCard(tester, unit: 'kilograms per week');
++      await pumpCard(tester, width: 250, unit: 'kilograms per week');
+       title = titleRect(tester);
+       reading = tester.getRect(find.text('92 kilograms per week'));
+       average = tester.getRect(find.textContaining('Ø'));
+@@ -4271,6 +4273,7 @@ void main() {
+ 
+   testWidgets('a wide card folds the deficit note onto the period line; a '
+       'narrow card stacks it', (tester) async {
++    await tester.runAsync(loadAppFonts);
+     tester.view
+       ..physicalSize = const Size(1600, 800)
+       ..devicePixelRatio = 1.0;
+@@ -4309,7 +4312,7 @@ void main() {
+ 
+     await tester.pumpWidget(
+       makeTestableWidgetNoScroll(
+-        Center(child: SizedBox(width: 320, child: card())),
++        Center(child: SizedBox(width: 240, child: card())),
+       ),
+     );
+     final stackedPeriod = tester.getRect(find.text(periodText));
+@@ -4320,13 +4323,11 @@ void main() {
+       reason: 'a narrow card keeps the note on its own line above the period',
+     );
+ 
+-    // Measured, not guessed (test glyphs are a full em wide): at 556 the
+-    // corner block no longer fits beside the identity and drops below the
+-    // title row, while the reading and the status caption still fit one
+-    // row, and the note has its own row but not the period line.
++    // With the app fonts at 310, the note still stacks but fits on one
++    // line, and the reading and status fit side by side.
+     await tester.pumpWidget(
+       makeTestableWidgetNoScroll(
+-        Center(child: SizedBox(width: 556, child: card())),
++        Center(child: SizedBox(width: 310, child: card())),
+       ),
+     );
+     final roomyPeriod = tester.getRect(find.text(periodText));
+diff --git a/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart b/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart
+index 4fc6b33e7..3604de934 100644
+--- a/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart
++++ b/test/features/habits/ui/charts/habit_completion_rate_chart_test.dart
+@@ -310,7 +310,7 @@ void main() {
+ 
+     testWidgets('a wrapped headline grows downward instead of overlapping '
+         'the plot', (tester) async {
+-      tester.view.physicalSize = const Size(358, 1200);
++      tester.view.physicalSize = const Size(220, 1200);
+       tester.view.devicePixelRatio = 1;
+       addTearDown(tester.view.reset);
+ 
+diff --git a/test/services/window_service_test.dart b/test/services/window_service_test.dart
+index 2e5a10125..5780f1868 100644
+--- a/test/services/window_service_test.dart
++++ b/test/services/window_service_test.dart
+@@ -596,7 +596,10 @@ void main() {
+     });
+ 
+     test('gives up after the frame budget when no frame comes', () {
+-      TestWidgetsFlutterBinding.ensureInitialized();
++      // Frames stay disabled, which skips the wait, until a root widget exists.
++      TestWidgetsFlutterBinding.ensureInitialized().attachRootWidget(
++        const SizedBox(),
++      );
+       fakeAsync((async) {
+         var resolved = false;
+         // An idle test binding never renders the frame endOfFrame waits for.
+diff --git a/test/widgets/day_indicators/day_mark_cell_test.dart b/test/widgets/day_indicators/day_mark_cell_test.dart
+index de6c28ce1..1e2cd2662 100644
+--- a/test/widgets/day_indicators/day_mark_cell_test.dart
++++ b/test/widgets/day_indicators/day_mark_cell_test.dart
+@@ -1,5 +1,6 @@
+ import 'package:flutter/semantics.dart';
+ import 'package:flutter_test/flutter_test.dart';
++import 'package:intl/date_symbol_data_local.dart';
+ import 'package:lotti/features/design_system/components/ds_dashed_border.dart';
+ import 'package:lotti/features/design_system/components/ds_quiet_ink.dart';
+ import 'package:lotti/features/design_system/components/tooltips/ds_tooltip.dart';
+@@ -349,6 +350,7 @@ void main() {
+ 
+   testWidgets('the weekday is the first two characters of the localized '
+       'abbreviation', (tester) async {
++    await initializeDateFormatting();
+     final tuesday = DateTime.utc(2026, 8, 11);
+     final thursday = DateTime.utc(2026, 8, 13);
+     final saturday = DateTime.utc(2026, 8, 15);
