@@ -4,6 +4,10 @@ import 'package:hottest/src/arguments.dart';
 import 'package:hottest/src/processors.dart';
 import 'package:hottest/src/project/sdk.dart';
 
+/// Leave room for compiler and GC threads on larger machines. On two
+/// CPUs, rounding down to one worker would serialize file declaration.
+int initialWorkerCount(int processors) => processors == 2 ? 2 : max(1, processors * 3 ~/ 4);
+
 /// The options that take a value, `--name=value` or `--name value`,
 /// besides [sdkFlags].
 const valueOptions = {
@@ -107,11 +111,7 @@ class Options {
     String? value(String name) => args[name];
 
     final watch = args.flag('watch');
-    // A flutter_tester compiles and collects garbage on threads of its own,
-    // which add about 40% to the CPU of the test thread. One worker per core
-    // leaves them fighting for the cores, and suites finished 8 to 12% sooner
-    // with three workers per four cores.
-    final defaultWorkers = watch ? 4 : max(1, availableProcessors() * 3 ~/ 4);
+    final defaultWorkers = watch ? 4 : initialWorkerCount(availableProcessors());
     final totalShards = int.parse(value('total-shards') ?? '1');
     final shardIndex = int.parse(value('shard-index') ?? '0');
     if (shardIndex < 0 || shardIndex >= totalShards) {

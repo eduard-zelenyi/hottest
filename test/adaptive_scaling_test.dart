@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:hottest/src/cli/options.dart';
 import 'package:hottest/src/processors.dart';
 import 'package:test/test.dart';
 
@@ -55,7 +56,7 @@ void main() {
     }, testOn: 'windows');
 
     test('recovers cleanly when a worker crashes during a --isolation=test run', () async {
-      final baseWorkers = max(1, processors * 3 ~/ 4);
+      final baseWorkers = initialWorkerCount(processors);
       final fileCount = max(4, baseWorkers * 2);
       for (var f = 0; f < fileCount; f++) {
         final name = 'w_${f.toString().padLeft(2, '0')}_test.dart';

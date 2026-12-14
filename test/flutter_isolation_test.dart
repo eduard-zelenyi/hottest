@@ -29,6 +29,32 @@ void main() {
       _writeTests(fixture);
     });
 
+    test('file retries recycle the process even within a single file', () async {
+      const file = 'test/retry_recycle_test.dart';
+      fixture.write(file, '''
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  setUpAll(() {
+    File('retry_pids').writeAsStringSync('\$pid\\n', mode: FileMode.append);
+  });
+  for (var i = 0; i < 202; i++) {
+    test('retry \$i', () => fail('intentional'));
+  }
+}
+''');
+      final run = await fixture.run(['--workers=1', '--isolation=file', file]);
+      expect(run.exitCode, 1, reason: run.combined);
+      expect(run.tests, {for (var i = 0; i < 202; i++) 'retry $i': failed});
+      final processes = File('${fixture.root}/retry_pids').readAsLinesSync();
+      expect(processes, hasLength(203)); // One file engine and 202 retries.
+      expect(processes.toSet().length, greaterThan(1));
+      for (final pid in processes.toSet()) {
+        expect(processes.where((id) => id == pid).length, lessThanOrEqualTo(200));
+      }
+    });
+
     test('engine recycling starts exactly one replacement per retired worker', () async {
       const file = 'test/recycle_test.dart';
       const count = 202;

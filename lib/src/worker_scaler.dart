@@ -17,8 +17,8 @@ typedef ScaleDecision = ({int delta, bool retireParked});
 /// Scales active concurrency up during wait-bound phases (tests spending most
 /// of their wall time on timers, I/O, or subprocesses), and scales back down
 /// toward [baseWorkers] when:
-/// - total worker RSS exceeds [ramBudgetBytes] (retiring parked workers first,
-///   then retiring excess active workers between files to reclaim memory), or
+/// - the workers use more memory than [workerMemoryBudget] (retiring parked
+///   workers first, then active ones between files, down to a single one), or
 /// - observed CPU saturates [scaleDownThresholdCpu] (e.g. when a suite shifts
 ///   from wait-bound files to CPU-bound files, or external load arrives).
 ///
@@ -35,7 +35,8 @@ class AdaptiveWorkerScaler {
     this.cooldownMs = 4000,
     this.windowMs = 2500,
     this.minRemainingWallMs = 6000,
-  }) : maxWorkers = max(baseWorkers, min(baseWorkers * 3, processors.ceil() * 2)),
+    int? maxWorkers,
+  }) : maxWorkers = maxWorkers ?? max(baseWorkers, min(baseWorkers * 3, processors.ceil() * 2)),
        maxStep = max(2, (baseWorkers + 1) ~/ 2);
 
   final double processors;
@@ -57,13 +58,19 @@ class AdaptiveWorkerScaler {
   /// wall time remains for the active workers.
   final int minRemainingWallMs;
 
-  /// Upper bound on active workers regardless of CPU headroom.
+  /// Upper bound on active workers regardless of CPU headroom, [baseWorkers]
+  /// with `--workers`, which then only memory lowers.
   final int maxWorkers;
 
   /// Maximum workers to add or pause in a single scaling step.
   final int maxStep;
 
   int? _lastDecisionMs;
+  int? _lastMemoryDecisionMs;
+
+  /// Time between two steps under memory pressure, shorter than [cooldownMs]
+  /// and not delayed by a step for the CPU.
+  static const _memoryCooldownMs = 2000;
 
   /// Target active CPU cores (leaves ~22% headroom for GC, JIT, and OS).
   double get targetCpuCores => processors * 0.78;
@@ -74,9 +81,6 @@ class AdaptiveWorkerScaler {
   /// Scale back down toward [baseWorkers] when observed CPU reaches this level
   /// (wide deadband above [scaleUpThresholdCpu] to avoid oscillation).
   double get scaleDownThresholdCpu => processors * 0.90;
-
-  /// Maximum total worker RSS allowed (55% of physical/container RAM).
-  int? get ramBudgetBytes => totalMemoryBytes == null ? null : (totalMemoryBytes! * 0.55).round();
 
   /// Minimum assumed per-worker RSS when projecting memory for new workers.
   int get _minPerWorkerBytes => isFlutter ? 512 * 1024 * 1024 : 64 * 1024 * 1024;
@@ -98,31 +102,42 @@ class AdaptiveWorkerScaler {
     required int remainingWorkMs,
     required List<ResourceSample> samples,
     int? claimableWork,
+    int? sampleClockMs,
   }) {
-    if (processors <= 1 || activeWorkers <= 0 || samples.isEmpty) {
-      return _hold;
-    }
-    if (_lastDecisionMs != null && elapsedMs - _lastDecisionMs! < cooldownMs) {
+    if (activeWorkers <= 0 || samples.isEmpty) {
       return _hold;
     }
     final latestRss = samples.last.rssBytes;
 
     // 1. RAM pressure: first retire any already-parked workers to free memory
-    // without cutting active concurrency; if still over budget, scale down
-    // active workers toward baseWorkers and retire them between files.
-    final budget = ramBudgetBytes;
-    if (budget != null && latestRss > budget) {
+    // without cutting active concurrency; if still over budget, retire active
+    // workers between files, also below baseWorkers: a slow run beats a
+    // machine out of memory.
+    final budget = workerMemoryBudget(
+      totalMemoryBytes: totalMemoryBytes,
+      workerBytes: latestRss,
+      availableBytes: samples.last.availableMemoryBytes,
+    );
+    final memoryCooldown = _lastMemoryDecisionMs != null && elapsedMs - _lastMemoryDecisionMs! < _memoryCooldownMs;
+    if (budget != null && latestRss > budget && !memoryCooldown) {
       if (liveWorkerCount > activeWorkers) {
-        _lastDecisionMs = elapsedMs;
+        _lastDecisionMs = _lastMemoryDecisionMs = elapsedMs;
         return (delta: 0, retireParked: true);
       }
-      if (activeWorkers > baseWorkers) {
+      if (activeWorkers > 1) {
         final excessBytes = latestRss - budget;
         final perWorkerBytes = max(_minPerWorkerBytes, latestRss ~/ max(1, liveWorkerCount));
-        final remove = max(1, (excessBytes / perWorkerBytes).ceil()).clamp(1, activeWorkers - baseWorkers);
-        _lastDecisionMs = elapsedMs;
+        final remove = max(1, (excessBytes / perWorkerBytes).ceil()).clamp(1, activeWorkers - 1);
+        _lastDecisionMs = _lastMemoryDecisionMs = elapsedMs;
         return (delta: -remove, retireParked: true);
       }
+    }
+
+    if (sampleClockMs != null && sampleClockMs - samples.last.tMs > 1500) {
+      return _hold;
+    }
+    if (processors <= 1 || (_lastDecisionMs != null && elapsedMs - _lastDecisionMs! < cooldownMs)) {
+      return _hold;
     }
 
     final cutoff = samples.last.tMs - windowMs;
@@ -200,7 +215,15 @@ class AdaptiveWorkerScaler {
       } else {
         final currentPerWorker = latestRss ~/ max(1, recent.last.workers.length);
         final projectedPerWorker = (max(currentPerWorker, _minPerWorkerBytes) * (isFlutter ? 1.35 : 1.15)).round();
-        maxNewSpawns = headroom ~/ max(1, projectedPerWorker);
+        final fits = headroom ~/ max(1, projectedPerWorker);
+        if (!isFlutter) {
+          maxNewSpawns = fits;
+        } else {
+          final conservative = max(0, budget ~/ minBytesBeforeRecycle - liveWorkerCount);
+          maxNewSpawns = conservative > 0
+              ? min(fits, conservative)
+              : _measuredFlutterSpawns(recent, liveWorkerCount, budget);
+        }
       }
       add = min(add, alreadyLive + maxNewSpawns);
     }
@@ -211,26 +234,95 @@ class AdaptiveWorkerScaler {
     _lastDecisionMs = elapsedMs;
     return (delta: add, retireParked: false);
   }
+
+  // Once startup reservations are exhausted, charge only new processes
+  // for a padded peak. The live ones already count against the budget.
+  int _measuredFlutterSpawns(List<ResourceSample> recent, int live, int budget) {
+    final last = recent.last;
+    final span = last.tMs - recent.first.tMs;
+    if (span <= 0 || live == 0) return 0;
+    var peak = 0;
+    final total = totalMemoryBytes;
+    if (total == null) return 0;
+    var leastAvailable = total;
+    // Leave room for live processes to reach the recycling threshold.
+    var peakTotal = live * measuredWorkerFloor;
+    for (final sample in recent) {
+      final available = sample.availableMemoryBytes;
+      if (available == null || sample.workers.length != live) return 0;
+      leastAvailable = min(leastAvailable, available);
+      peakTotal = max(peakTotal, sample.rssBytes);
+      for (final entry in sample.workers.entries) {
+        if (!last.workers.containsKey(entry.key) || entry.value.rssBytes <= 0) return 0;
+        peak = max(peak, entry.value.rssBytes);
+      }
+    }
+
+    // Allow for another cooldown of growth. A shrinking worker must not
+    // mask a different worker retaining memory as engines turn over.
+    var growth = 0;
+    for (final entry in last.workers.entries) {
+      growth += max(0, entry.value.rssBytes - recent.first.workers[entry.key]!.rssBytes);
+    }
+    final projectedGrowth = (growth * cooldownMs / span).ceil();
+    final spare = min(budget - peakTotal, leastAvailable - total ~/ 10);
+    // Give each new process at least 25% above the recycling floor and
+    // leave another 128 MiB for fluctuations between memory samples.
+    final reservation = max(measuredWorkerFloor * 5 ~/ 4, (peak * 1.35).ceil());
+    final fits = (spare - projectedGrowth - (128 << 20)) ~/ reservation;
+    // A small pool has less evidence. Add at most two before measuring again.
+    return fits.clamp(0, live < 4 ? 1 : 2);
+  }
 }
+
+/// The memory all workers together may use: 55% of [totalMemoryBytes], and no
+/// more than what they use now plus what the machine has left, less a reserve
+/// of 10%. Other processes, like a VM or a local model, shrink it.
+int? workerMemoryBudget({required int? totalMemoryBytes, required int workerBytes, required int? availableBytes}) {
+  if (totalMemoryBytes == null) {
+    return null;
+  }
+  final share = (totalMemoryBytes * 0.55).round();
+  if (availableBytes == null) {
+    return share;
+  }
+  return min(share, max(0, workerBytes + availableBytes - totalMemoryBytes ~/ 10));
+}
+
+/// How many Flutter workers fit if each grows to the recycling floor.
+/// Keep at least one so the suite can make progress.
+int affordableWorkers(int workers, {required int? totalMemoryBytes, required int? availableBytes}) {
+  final budget = workerMemoryBudget(totalMemoryBytes: totalMemoryBytes, workerBytes: 0, availableBytes: availableBytes);
+  return budget == null ? workers : min(workers, max(1, budget ~/ minBytesBeforeRecycle));
+}
+
+/// Initial reservation until the pool has measured its workers.
+const minBytesBeforeRecycle = 1536 * 1024 * 1024;
+
+/// After startup, recycle smaller workers as soon as they exceed their
+/// share. A light suite can then fit 12 workers in less than 9 GiB.
+const measuredWorkerFloor = 512 << 20;
+
+/// Engines after which a worker is recycled in any case.
+const maxEnginesBeforeRecycle = 200;
 
 /// Returns how many spawned Flutter lightweight engines a single worker process
 /// may run before being recycled, sized from [totalMemoryBytes] and active
-/// [workers].
+/// [workers], while its memory is not measured.
 ///
 /// Why recycling is necessary: `flutter_tester`'s `Spawn(entrypoint, route)`
 /// (in Flutter's `shell/testing/tester_main.cc`) retains every spawned C++
-/// `flutter::Shell` and its native Skia/font/surface buffers (~6–7 MB per
-/// engine, observed as live `Malloc Small` allocations in `vmmap`/`heap`) for
-/// the lifetime of the `flutter_tester` process. `flutter_tester` exposes no
+/// `flutter::Shell` and its native Skia/font/surface buffers (6–7 MB per
+/// engine of a small suite, about 20 MB on lotti and 230 MB in some of its
+/// files) for the lifetime of the `flutter_tester` process. `flutter_tester` exposes no
 /// exported symbol or teardown hook to destroy an individual spawned `Shell`
 /// (`Isolate.current.kill()` only ends the Dart isolate). Without recycling,
 /// large Flutter suites under per-test isolation grow linearly past 20 GB of
 /// non-reclaimable native memory across workers.
 int flutterEnginesBeforeRecycle({required int? totalMemoryBytes, required int workers}) {
   const baseWorkerBytes = 500 * 1024 * 1024;
-  const bytesPerEngine = 7 * 1024 * 1024;
+  const bytesPerEngine = 20 * 1024 * 1024;
   const minEngines = 40;
-  const maxEngines = 200;
   if (totalMemoryBytes == null) {
     return 120;
   }
@@ -239,5 +331,5 @@ int flutterEnginesBeforeRecycle({required int? totalMemoryBytes, required int wo
   if (availableForLeak <= 0) {
     return minEngines;
   }
-  return (availableForLeak ~/ bytesPerEngine).clamp(minEngines, maxEngines);
+  return (availableForLeak ~/ bytesPerEngine).clamp(minEngines, maxEnginesBeforeRecycle);
 }

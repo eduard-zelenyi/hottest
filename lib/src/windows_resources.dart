@@ -45,8 +45,12 @@ final class _ProcessMemoryCounters extends Struct {
   external int peakWorkingSetSize;
   @UintPtr()
   external int workingSetSize;
-  @Array(6)
-  external Array<UintPtr> quotaAndPagefileCounters;
+  @Array(4)
+  external Array<UintPtr> quotaCounters;
+  @UintPtr()
+  external int pagefileUsage;
+  @UintPtr()
+  external int peakPagefileUsage;
 }
 
 final class _MemoryStatusEx extends Struct {
@@ -103,7 +107,8 @@ int? windowsPhysicalMemory({bool used = false}) {
     const ticksPerMillisecond = 10000;
     return (
       pid: pid,
-      rssBytes: memory.workingSetSize,
+      // Private commit includes pages trimmed from the working set.
+      rssBytes: memory.workingSetSize > memory.pagefileUsage ? memory.workingSetSize : memory.pagefileUsage,
       pcpu: 0.0,
       cpuTimeMs: (kernel.first + user.first) ~/ ticksPerMillisecond,
     );

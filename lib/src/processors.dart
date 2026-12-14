@@ -54,6 +54,23 @@ String? parseCgroupV2Path(String? procSelfCgroup) {
   return null;
 }
 
+/// Every visible ancestor can impose a tighter CPU or memory limit.
+Iterable<String> cgroupDirectories(String? procSelfCgroup) sync* {
+  var dir = '/sys/fs/cgroup';
+  final path = parseCgroupV2Path(procSelfCgroup) ?? '/';
+  for (final part in ['', ...path.split('/').where((part) => part.isNotEmpty)]) {
+    if (part == '..') {
+      break;
+    }
+    if (part.isNotEmpty) {
+      dir = '$dir/$part';
+    }
+    yield dir;
+  }
+}
+
+final memoryCgroups = cgroupDirectories(_read('/proc/self/cgroup')).toList();
+
 /// Prefer the outermost equally tight quota so the sampled usage includes
 /// siblings competing for the same CPU budget.
 ({int processors, double capacity, Set<int>? allowed, String? quotaDir}) resolveLinuxCpuLimits({
@@ -66,15 +83,7 @@ String? parseCgroupV2Path(String? procSelfCgroup) {
   final capacity = min(online, allowed?.length ?? online);
   var limit = capacity.toDouble();
   String? quotaDir;
-  var dir = '/sys/fs/cgroup';
-  final path = parseCgroupV2Path(procSelfCgroup) ?? '/';
-  for (final part in ['', ...path.split('/').where((part) => part.isNotEmpty)]) {
-    if (part == '..') {
-      break;
-    }
-    if (part.isNotEmpty) {
-      dir = '$dir/$part';
-    }
+  for (final dir in cgroupDirectories(procSelfCgroup)) {
     final quota = _quota(readCpuMax(dir));
     if (quota != null && (quota < limit || (quota == limit && quotaDir == null))) {
       limit = quota;
@@ -132,10 +141,21 @@ int? availableMemoryBytes() {
   if (Platform.isLinux) {
     return _cachedMemoryBytes = usableMemoryBytes(
       meminfo: _read('/proc/meminfo'),
-      memoryMax: _read('/sys/fs/cgroup/memory.max'),
+      memoryMax: tightestMemoryLimit(memoryCgroups, _read)?.toString(),
     );
   }
   return null;
+}
+
+int? tightestMemoryLimit(Iterable<String> directories, String? Function(String) read) {
+  int? limit;
+  for (final dir in directories) {
+    final bytes = int.tryParse(read('$dir/memory.max')?.trim() ?? '');
+    if (bytes != null && bytes > 0 && (limit == null || bytes < limit)) {
+      limit = bytes;
+    }
+  }
+  return limit;
 }
 
 /// The smaller of `MemTotal` from `/proc/meminfo` and cgroup v2 `memory.max`,

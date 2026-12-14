@@ -18,6 +18,7 @@ class ResourceSample {
     required this.workers,
     this.systemCpuCores,
     this.systemMemoryBytes,
+    this.availableMemoryBytes,
   });
 
   /// Milliseconds since the test run started.
@@ -26,16 +27,17 @@ class ResourceSample {
   /// Sum of active CPU cores across all live workers during this interval.
   final double cpuCores;
 
-  /// Sum of resident memory (RSS) in bytes across all live workers.
+  /// Sum of worker memory in bytes. Use footprint on macOS, the larger
+  /// of private commit and working set on Windows, and RSS elsewhere.
   final int rssBytes;
 
   /// Active CPU cores used by the hottest coordinator process.
   final double coordinatorCpuCores;
 
-  /// Resident memory (RSS) in bytes of the hottest coordinator process.
+  /// Coordinator memory measured like [rssBytes].
   final int coordinatorRssBytes;
 
-  /// Per-worker CPU cores and RSS bytes, keyed by worker id.
+  /// Per-worker CPU cores and memory bytes, keyed by worker id.
   final Map<int, ({double cpuCores, int rssBytes})> workers;
 
   /// Total active CPU cores across the entire machine (or container cgroup)
@@ -45,6 +47,9 @@ class ResourceSample {
 
   /// Physical memory in use, including non-free cache pages on macOS.
   final int? systemMemoryBytes;
+
+  /// Memory the machine can still hand out without swapping.
+  final int? availableMemoryBytes;
 
   Map<String, Object?> toJson() => {
     'tMs': tMs,
@@ -99,7 +104,7 @@ class TestTimelineEntry {
 /// Raw OS sample of one process.
 typedef ProcessStat = ({int pid, int rssBytes, double pcpu, int cpuTimeMs});
 
-/// Periodically samples CPU core usage and RSS memory of the coordinator,
+/// Periodically samples CPU core usage and memory of the coordinator,
 /// all live worker processes, and total machine CPU with negligible overhead.
 class ResourceMonitor {
   ResourceMonitor({
@@ -173,6 +178,7 @@ class ResourceMonitor {
     var coordinatorRss = 0;
     final perWorker = <int, ({double cpuCores, int rssBytes})>{};
     for (final stat in stats) {
+      final bytes = Platform.isMacOS ? macFootprintBytes(stat.pid) ?? stat.rssBytes : stat.rssBytes;
       final previous = _prev[stat.pid];
       final double cpuCores;
       if (previous != null && tMs > previous.tMs && stat.cpuTimeMs >= previous.cpuTimeMs) {
@@ -184,7 +190,7 @@ class ResourceMonitor {
 
       if (stat.pid == pid) {
         coordinatorCpu = cpuCores;
-        coordinatorRss = stat.rssBytes;
+        coordinatorRss = bytes;
         continue;
       }
       final workerId = workersByPid[stat.pid];
@@ -192,8 +198,8 @@ class ResourceMonitor {
         continue;
       }
       totalCpu += cpuCores;
-      totalRss += stat.rssBytes;
-      perWorker[workerId] = (cpuCores: cpuCores, rssBytes: stat.rssBytes);
+      totalRss += bytes;
+      perWorker[workerId] = (cpuCores: cpuCores, rssBytes: bytes);
     }
     // Preserve raw system CPU without per-sample max against worker ps deltas
     // (Linux `ps time` has 1-second resolution and oscillates per 500ms sample;
@@ -210,6 +216,7 @@ class ResourceMonitor {
         workers: perWorker,
         systemCpuCores: systemCpu,
         systemMemoryBytes: systemMemory,
+        availableMemoryBytes: unusedMemoryBytes(),
       ),
     );
   }
@@ -464,6 +471,101 @@ final _hostStatistics = DynamicLibrary.process()
       int Function(int, int, Pointer<Uint32>, Pointer<Uint32>)
     >('host_statistics');
 
+final _procPidRusage = DynamicLibrary.process()
+    .lookupFunction<Int32 Function(Int32, Int32, Pointer<Void>), int Function(int, int, Pointer<Void>)>(
+      'proc_pid_rusage',
+    );
+
+/// `ri_phys_footprint` of [processId], the memory Activity Monitor shows. RSS
+/// leaves out compressed pages, so under pressure it shrinks while the process
+/// grows.
+int? macFootprintBytes(int processId) {
+  // struct rusage_info_v0: a 16 byte uuid, then 10 uint64_t.
+  final info = _macMalloc(96);
+  if (info == nullptr) {
+    return null;
+  }
+  try {
+    return _procPidRusage(processId, 0, info) == 0 ? info.cast<Uint64>()[9] : null;
+  } finally {
+    _macFree(info);
+  }
+}
+
+/// Memory the machine, or the container hottest runs in, can still hand out.
+int? unusedMemoryBytes() {
+  final total = availableMemoryBytes();
+  if (total == null) {
+    return null;
+  }
+  if (Platform.isMacOS) {
+    // HOST_VM_INFO64, the start of vm_statistics64_data_t.
+    return _macStatistics(
+      4,
+      38,
+      (info) => macAvailableMemoryBytes(
+        pageSize: _macPageSize,
+        free: info[0] - info[23],
+        purgeable: info[22],
+        fileBacked: info[34],
+      ),
+      statistics: _hostStatistics64,
+    );
+  }
+  if (Platform.isLinux) {
+    return linuxMemoryHeadroom(memoryCgroups, _readFileOrNull);
+  }
+  final used = _systemMemoryBytes();
+  return used == null ? null : total - used;
+}
+
+/// Estimate reclaimable RAM without assuming that any anonymous pages can
+/// be compressed. This must also hold before the first worker starts.
+int macAvailableMemoryBytes({
+  required int pageSize,
+  required int free,
+  required int purgeable,
+  required int fileBacked,
+}) => (free + purgeable + fileBacked) * pageSize;
+
+/// A parent with a higher limit can have less room because of siblings.
+int? linuxMemoryHeadroom(Iterable<String> directories, String? Function(String) read) {
+  var available = linuxAvailableMemoryBytes(read('/proc/meminfo') ?? '');
+  for (final dir in directories) {
+    final limit = read('$dir/memory.max');
+    if (limit == null || limit.trim() == 'max') continue;
+    final left = linuxAvailableMemoryBytes(
+      '',
+      memoryMax: limit,
+      memoryCurrent: read('$dir/memory.current'),
+      memoryStat: read('$dir/memory.stat'),
+    );
+    if (left != null && (available == null || left < available)) available = left;
+  }
+  return available;
+}
+
+/// `MemAvailable` of the host, or what is left below the cgroup v2 limit when
+/// that is less. The kernel drops inactive file cache before it hits the limit.
+int? linuxAvailableMemoryBytes(String meminfo, {String? memoryMax, String? memoryCurrent, String? memoryStat}) {
+  final match = RegExp(r'^MemAvailable:\s+(\d+)\s+kB', multiLine: true).firstMatch(meminfo);
+  final host = match == null ? null : int.parse(match[1]!) * 1024;
+  final limit = int.tryParse((memoryMax ?? '').trim());
+  final current = int.tryParse((memoryCurrent ?? '').trim());
+  if (limit == null || current == null) {
+    return host;
+  }
+  final cache = RegExp(r'^inactive_file (\d+)', multiLine: true).firstMatch(memoryStat ?? '');
+  final left = max(0, limit - current + (cache == null ? 0 : int.parse(cache[1]!)));
+  return host == null ? left : min(host, left);
+}
+
+final _hostStatistics64 = DynamicLibrary.process()
+    .lookupFunction<
+      Int32 Function(Uint32, Int32, Pointer<Uint32>, Pointer<Uint32>),
+      int Function(int, int, Pointer<Uint32>, Pointer<Uint32>)
+    >('host_statistics64');
+
 int? linuxUsedMemoryBytes(String meminfo) {
   final total = RegExp(r'^MemTotal:\s+(\d+)\s+kB', multiLine: true).firstMatch(meminfo);
   final available = RegExp(r'^MemAvailable:\s+(\d+)\s+kB', multiLine: true).firstMatch(meminfo);
@@ -502,7 +604,12 @@ int? _systemMemoryBytes() {
   );
 }
 
-T? _macStatistics<T>(int flavor, int words, T Function(Pointer<Uint32>) read) {
+T? _macStatistics<T>(
+  int flavor,
+  int words,
+  T Function(Pointer<Uint32>) read, {
+  int Function(int, int, Pointer<Uint32>, Pointer<Uint32>)? statistics,
+}) {
   final info = _macMalloc(words * 4).cast<Uint32>();
   final count = _macMalloc(4).cast<Uint32>();
   if (info == nullptr || count == nullptr) {
@@ -517,7 +624,7 @@ T? _macStatistics<T>(int flavor, int words, T Function(Pointer<Uint32>) read) {
   final host = _machHostSelf();
   try {
     count.value = words;
-    final kr = _hostStatistics(host, flavor, info, count);
+    final kr = (statistics ?? _hostStatistics)(host, flavor, info, count);
     if (kr != 0 || count.value < words) {
       return null;
     }

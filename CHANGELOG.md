@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On two CPUs, automatic scaling starts with two workers when there are enough files and memory for both.
+
 - **Breaking** Every test runs in a fresh isolate or engine of its own by default (`--isolation=test`), so a test passes or fails the same, whichever tests ran before it and whichever worker runs it.
   `--isolation=file` runs the tests of a file one after another in one isolate or engine, like `flutter test`.
   That is faster for thousands of tests that take a millisecond, but a test can see state the tests before it left behind.
@@ -27,6 +29,9 @@
   It stopped with "is not in test/". Each file gets the `flutter_test_config.dart` closest to it, and reports name it by its path in the project.
   A path outside the project stops with "is not in the project".
   Timings and shared set-ups saved by an earlier version are learned again on the first run.
+- Keeps the workers within the memory other processes leave over.
+  The limit was 55% of the machine's RAM, however much a VM or a local model already held, and on macOS it did not count compressed memory.
+  Short of memory, hottest now goes down to a single worker, and with `--isolation=test` it restarts a Flutter worker that outgrew its share.
 
 ## 0.2.0
 
