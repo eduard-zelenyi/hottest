@@ -43,7 +43,7 @@ const String protocolPrefix = '\u0001HOTTEST ';
 /// Declares all tests once, then runs the test indices the coordinator sends
 /// on stdin, one at a time, in this warm process:
 ///
-/// - stdin: `RUN <index>`, `CLOSE_ENGINE`, `REDECLARE` (after a hot reload)
+/// - stdin: `FILES <json>` before declaration, then `RUN <index>`, `CLOSE_ENGINE`, `REDECLARE` (after a hot reload)
 ///   or `EXIT`
 /// - stdout: `READY <json>` with name and declaration of each test and the
 ///   files whose main threw, `RESULT <json>`
@@ -111,10 +111,9 @@ final bool _profiling = Platform.environment.containsKey('HOTTEST_PROFILE');
 /// Errors of the test that runs right now.
 List<String>? _currentErrors;
 
-/// The test files the next pass over the entry's files declares. First
-/// those of `HOTTEST_FILES`, one per line, all files without it. Later the
-/// file a worker declares when it gets its first test of it.
-Set<String>? _declaring = Platform.environment['HOTTEST_FILES']?.split('\n').where((it) => it.isNotEmpty).toSet();
+/// Files to declare on the next pass. Null selects all files and an empty
+/// set starts a worker that declares files on demand.
+Set<String>? _declaring;
 
 /// The files whose main threw while this isolate declared them, with the
 /// error, like one that installs another test binding than the one an
@@ -904,6 +903,45 @@ Future<void> _runWorker(
   final relays = engineFile == null;
 
   final pendingDrains = <String, Completer<void>>{};
+  late final StreamIterator<String> commandsFromHost;
+  if (relays) {
+    final controller = StreamController<String>();
+    // A profile drain must be answered even while a RUN command is waiting
+    // for it. Keep reading stdin independently of the command iterator.
+    commandsFromHost = StreamIterator(controller.stream);
+    stdin
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+          (line) {
+            if (line.startsWith('DRAINED ')) {
+              final id = line.substring('DRAINED '.length);
+              pendingDrains.remove(id)?.complete();
+              return;
+            }
+            controller.add(line);
+          },
+          onError: controller.addError,
+          onDone: () {
+            for (final completer in pendingDrains.values) {
+              if (!completer.isCompleted) {
+                completer.complete();
+              }
+            }
+            pendingDrains.clear();
+            controller.close();
+          },
+        );
+    if (!await commandsFromHost.moveNext()) {
+      throw StateError('Worker stdin closed before FILES');
+    }
+    final line = commandsFromHost.current;
+    if (!line.startsWith('FILES ')) {
+      throw const FormatException('Expected FILES before worker commands');
+    }
+    _declaring = (jsonDecode(line.substring('FILES '.length)) as List?)?.cast<String>().toSet();
+  }
+
   // flutter_tester ends a spawned engine without pausing it at its exit, so
   // when profiling, the host reads the engine's CPU samples before it ends.
   final Future<void> Function(String isolateId)? drainIsolate = _profiling && registerPort != null
@@ -983,7 +1021,7 @@ Future<void> _runWorker(
       } on Object catch (engineError, stack) {
         _undeclarable[file] = '$error\nand alone in a fresh engine: $engineError\n$stack';
       } finally {
-        // Not drained: stdin, which answers a drain, is read only after READY.
+        // Declaration engines have no test profile to drain.
         await declaring?.close();
         _resetDirectory();
       }
@@ -1346,31 +1384,9 @@ Future<void> _runWorker(
         yield message as String;
       }
     } else {
-      final controller = StreamController<String>();
-      stdin
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen(
-            (line) {
-              if (line.startsWith('DRAINED ')) {
-                final id = line.substring('DRAINED '.length);
-                pendingDrains.remove(id)?.complete();
-                return;
-              }
-              controller.add(line);
-            },
-            onError: controller.addError,
-            onDone: () {
-              for (final completer in pendingDrains.values) {
-                if (!completer.isCompleted) {
-                  completer.complete();
-                }
-              }
-              pendingDrains.clear();
-              controller.close();
-            },
-          );
-      yield* controller.stream;
+      while (await commandsFromHost.moveNext()) {
+        yield commandsFromHost.current;
+      }
     }
   }
 

@@ -26,11 +26,15 @@ typedef TearDownCrash = ({String file, int exitCode, String log});
 final List<TearDownCrash> tearDownCrashes = [];
 
 class Worker {
-  Worker._(this.id, this._process, {bool customProfilePeriod = false}) : _hasCustomProfilePeriod = customProfilePeriod {
+  Worker._(this.id, this._process, Set<String>? files, {bool customProfilePeriod = false})
+    : _hasCustomProfilePeriod = customProfilePeriod {
     // A worker that exits on its own before its exit code arrives closes the
     // pipe under the next command, like EXIT at the end of a run. Its exit
     // code tells, the write error would crash hottest after all tests passed.
     _process.stdin.done.ignore();
+    // A shard can exceed the OS limit for a single environment variable.
+    // Send it before any commands, in the same UTF-8 stream the worker reads.
+    _process.stdin.add(utf8.encode('FILES ${jsonEncode(files?.toList())}\n'));
     final stdoutDone = Completer<void>();
     _process.stdout
         .transform(utf8.decoder)
@@ -107,13 +111,12 @@ class Worker {
         ],
         environment: {
           ...?testConfigEnvironment,
-          if (files != null) 'HOTTEST_FILES': files.join('\n'),
           if (!locate) 'HOTTEST_LOCATE': 'false',
           if (options.allowNetwork) 'HOTTEST_ALLOW_NETWORK': 'true',
           'HOTTEST_ISOLATION': options.isolation.name,
         },
       );
-      return Worker._(id, process, customProfilePeriod: customProfilePeriod);
+      return Worker._(id, process, files, customProfilePeriod: customProfilePeriod);
     }
     final flutterDartFlags = [
       if (profileDirectory != null && !customProfilePeriod) '--profile_period=$profilePeriod',
@@ -150,14 +153,13 @@ class Worker {
         ...?testConfigEnvironment,
         'APP_NAME': packageName(),
         'UNIT_TEST_ASSETS': testAssetsDirectory,
-        if (files != null) 'HOTTEST_FILES': files.join('\n'),
         if (!locate) 'HOTTEST_LOCATE': 'false',
         'HOTTEST_ISOLATION': options.isolation.name,
         if (options.tags.isNotEmpty) 'HOTTEST_TAGS': jsonEncode(options.tags),
         if (options.excludeTags.isNotEmpty) 'HOTTEST_EXCLUDE_TAGS': jsonEncode(options.excludeTags),
       },
     );
-    return Worker._(id, process, customProfilePeriod: customProfilePeriod);
+    return Worker._(id, process, files, customProfilePeriod: customProfilePeriod);
   }
 
   final WorkerId id;

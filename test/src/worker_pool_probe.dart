@@ -6,10 +6,42 @@ import 'package:hottest/src/compile/entry.dart';
 import 'package:hottest/src/compile/frontend_server.dart';
 import 'package:hottest/src/project/sdk.dart';
 import 'package:hottest/src/run/worker_pool.dart';
+import 'package:hottest/src/run/worker_process.dart';
 import 'package:hottest/src/worker_scaler.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('a worker reads an initial shard larger than 128 KiB from stdin', () async {
+    const files = ['test/omitted_test.dart', 'test/selected_test.dart'];
+    for (final file in files) {
+      (File(file)..createSync(recursive: true)).writeAsStringSync('''
+import 'dart:io';
+import 'package:test/test.dart';
+
+void main() {
+  if (Platform.environment.containsKey('HOTTEST_FILES')) {
+    throw StateError('The file list was passed in the environment');
+  }
+  test('works', () {});
+}
+''');
+    }
+    final sdk = Sdk.dart(dartSdkOfHottest());
+    final options = Options.parse([]);
+    final dill = File('build/hottest/large_shard.dill');
+    final compiled = await compileTestFiles(sdk, dill, options, files);
+    await compiled.compiler.quit();
+    // Only the last path matches an import. Dropping the list would declare
+    // both files, and truncating it would miss the selected file.
+    final shard = {for (var i = 0; i < 4000; i++) 'test/features/large suite/über/feature_${i}_test.dart', files.last};
+    final worker = await Worker.start(const WorkerId(0), sdk, dill, options, shard);
+    addTearDown(worker.exit);
+    final declared = await worker.ready;
+    expect(declared.tests.map((test) => test.name), ['${files.last} works']);
+    final more = await worker.declare({files.first});
+    expect(more.tests.map((test) => test.name), unorderedEquals([for (final file in files) '$file works']));
+  });
+
   test('an idle file worker tears down and exits while another slot still owns queued tests', () async {
     const files = ['test/short_test.dart', 'test/long_test.dart'];
     (File(files.first)..createSync(recursive: true)).writeAsStringSync('''
