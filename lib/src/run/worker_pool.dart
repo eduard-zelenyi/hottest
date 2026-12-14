@@ -255,12 +255,31 @@ class WorkerPool {
     if (seed != null) {
       stdout.writeln('Shuffling test order with --test-randomize-ordering-seed=$seed');
     }
-    final progress = createProgress(workers: slots);
+    final progress = createProgress(workers: slots, timeline: _options.liveTimeline);
+    // Fixed worker counts and watch runs have no adaptive sampler.
+    ResourceMonitor? displayMonitor;
     final Map<int, TestResult> results;
     try {
+      if (progress is LiveProgress) {
+        final monitor =
+            resourceMonitor ??
+            (displayMonitor = ResourceMonitor(
+              clock: Stopwatch()..start(),
+              liveWorkers: () => liveWorkerPids,
+              interval: const Duration(milliseconds: 500),
+              keepHistory: false,
+            )..start());
+        progress.state.cpuCapacity = monitor.cpuCapacity;
+        progress.state.resources = () {
+          final sample = monitor.samples.lastOrNull;
+          if (sample == null || monitor.clock.elapsedMilliseconds - sample.tMs > 2000) return null;
+          return sample;
+        };
+      }
       results = await _runAll(names, filter, progress, resourceMonitor: resourceMonitor);
     } finally {
       progress.done();
+      await displayMonitor?.stop();
     }
     _history.save();
     return results;
@@ -304,13 +323,19 @@ class WorkerPool {
       };
     }
 
+    final byFile = <String, List<int>>{};
+    for (final index in [...queue]..sort()) {
+      (byFile[splitTestName(names[index]).$1] ??= []).add(index);
+    }
+    final files = byFile.keys.toList();
+    final live = progress is LiveProgress ? progress.state : null;
+    if (live != null) {
+      for (final entry in byFile.entries) {
+        live.fileTotals[entry.key] = entry.value.length;
+      }
+    }
     final Scheduler scheduler;
     if (isolation == Isolation.test) {
-      final byFile = <String, List<int>>{};
-      for (final index in [...queue]..sort()) {
-        (byFile[splitTestName(names[index]).$1] ??= []).add(index);
-      }
-      final files = byFile.keys.toList();
       final failedFiles = <String>{};
       if (seed != null) {
         final random = Random(seed);
@@ -355,11 +380,6 @@ class WorkerPool {
       // dart test, so setUpAll runs once and tests that build on each other
       // pass. Files with tests that failed last time first, so a red result
       // shows up fast, then the longest, so the workers finish together.
-      final byFile = <String, List<int>>{};
-      for (final index in [...queue]..sort()) {
-        (byFile[splitTestName(names[index]).$1] ??= []).add(index);
-      }
-      final files = byFile.keys.toList();
       if (seed != null) {
         final random = Random(seed);
         files.shuffle(random);
@@ -397,6 +417,20 @@ class WorkerPool {
     // Counted when they start, so ramping up never passes the slots.
     final concurrency = WorkerConcurrency(scheduler, live: _workers.length);
     _runningConcurrency = concurrency;
+    // Read the current process on each frame. A recycled worker keeps its
+    // slot, but must never inherit CPU or RSS from the previous process.
+    if (live != null) {
+      live.snapshot = () => [
+        for (final (slot, worker) in _workers.indexed)
+          WorkerRow(worker.id.value, switch (worker) {
+            _ when worker.hasExited => 'off',
+            _ when _retired.contains(worker) => 'stopping',
+            _ when !worker.isReady => 'starting',
+            _ when concurrency.isParked(slot) => 'parked',
+            _ => 'idle',
+          }),
+      ];
+    }
     final readySlots = <int>{};
 
     // A file stays on its owning slot, even when a crash returns a batch.
@@ -607,6 +641,10 @@ class WorkerPool {
           for (var i = 0; i < batch.length; i++) {
             final index = batch[i];
             final (file, name) = splitTestName(names[index]);
+            if (live != null && isolation == Isolation.test) {
+              live.batchLeft[worker.id.value] = batch.length - i;
+            }
+            live?.timeline?.start(slot, file);
             progress.started(worker.id, file, name);
             final spanStartUs = timelineClock?.elapsedMicroseconds;
             final roundTrip = Stopwatch()..start();
@@ -622,6 +660,7 @@ class WorkerPool {
               // The tearDownAll of the file before crashed the worker, see
               // tearDownCrashes. This test and the rest of the batch run in
               // its replacement, as if nothing happened.
+              live?.timeline?.cancel(slot);
               progress.stopped(worker.id);
               scheduler.giveBack(batch.sublist(i));
               break;
@@ -632,6 +671,7 @@ class WorkerPool {
             // runs once more in the replacement; crashing again fails it.
             if (crashed && isolation == Isolation.test) {
               if (crashRetried.add(index)) {
+                live?.timeline?.cancel(slot);
                 progress.stopped(worker.id);
                 scheduler.giveBack(batch.sublist(i));
                 break;
@@ -672,6 +712,7 @@ class WorkerPool {
             }
             // The round trip, as thousands of tiny tests take mostly that.
             scheduler.finished(index, ms: roundTrip.elapsedMilliseconds, setUpAllMs: result.setUpAllMs);
+            live?.timeline?.finish(slot, failed: result.outcome == TestOutcome.failed);
             progress.finished(
               worker.id,
               file,
@@ -1216,6 +1257,7 @@ class WorkerConcurrency {
   int get peakLive => _peakLive;
   int get live => _live;
   int get active => live - _parked.length;
+  bool isParked(int slot) => _parked.contains(slot);
   bool retireParked = false;
 
   void started() {

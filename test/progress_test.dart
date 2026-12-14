@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:hottest/src/live_timeline.dart';
 import 'package:hottest/src/progress.dart';
+import 'package:hottest/src/resource_monitor.dart';
 import 'package:hottest/src/run/worker_pool.dart';
 import 'package:hottest/src/run/worker_process.dart';
 import 'package:hottest/src/test_report.dart';
@@ -167,6 +169,139 @@ void main() {
       now: now,
     );
     expect(running.map(_plain).join('\n'), isNot(contains('analyzing')));
+  });
+
+  group('live worker table', () {
+    late LiveState live;
+    setUp(() {
+      live = state()
+        ..snapshot = () => [
+          const WorkerRow(7, 'idle'),
+          const WorkerRow(3, 'idle'),
+          const WorkerRow(12, 'parked'),
+          const WorkerRow(14, 'off'),
+          const WorkerRow(15, 'idle'),
+        ];
+      live.cpuCapacity = 32;
+      live.resources = () => const ResourceSample(
+        tMs: 200,
+        cpuCores: 1.5,
+        rssBytes: 300 * 1024 * 1024,
+        coordinatorCpuCores: 0.1,
+        coordinatorRssBytes: 50 * 1024 * 1024,
+        workers: {
+          7: (cpuCores: 1.4, rssBytes: 200 * 1024 * 1024),
+          3: (cpuCores: 0.1, rssBytes: 80 * 1024 * 1024),
+          12: (cpuCores: 0.0, rssBytes: 20 * 1024 * 1024),
+        },
+      );
+      for (final test in live.running.values) {
+        live.fileTotals[test.file] = 18;
+        live.fileDone[test.file] = 7;
+      }
+    });
+
+    List<String> render({int width = 79, int height = 23}) => renderLiveView(
+      live,
+      width: width,
+      height: height,
+      maxWorkerLines: 13,
+      elapsed: const Duration(seconds: 18),
+      now: now,
+    ).map(_plain).toList();
+
+    test('CPU uses available cores and RAM stays in GB even below one GB', () {
+      expect(formatCpu(16.39, 32), '16.4/32');
+      expect(formatRamGb(56000000), '0.06');
+      expect(formatRamGb(1250000000), '1.25');
+      live.cpuCapacity = 2.5;
+      final lines = render();
+      expect(lines[1], contains('CPU 1.6/2.5'));
+      expect(lines[3], contains('1.4/2.5'));
+      expect(lines.join(), isNot(contains('MiB')));
+    });
+
+    test('slot order, file assignments, process samples and coordinator-inclusive totals', () {
+      final lines = render();
+      expect(lines.first, contains('✗ 1'));
+      expect(lines[1], contains('Total CPU 1.6/32  RSS 0.37 GB'));
+      expect(lines[3], matches('w01 navigation_test.dart.*7/18 +11 +1[.]4/32 +0[.]21 +400ms'));
+      expect(lines[4], matches('w02 checkout_page_test.dart.*7/18 +11 +0[.]1/32 +0[.]08 +12.0s'));
+      expect(lines[5], matches('w03 parked +0 +0[.]0/32 +0[.]02'));
+      expect(lines[1], contains('1 off'));
+      expect(lines.join(), isNot(contains('w04')));
+      expect(lines[6], matches('w05 idle +0 +— +—'));
+      expect(lines.last, contains('! w02  12.0s  Checkout Page'));
+    });
+
+    test('exited rows free space without renumbering the remaining timeline', () {
+      live.running.remove(7);
+      live.snapshot = () => [const WorkerRow(7, 'off'), const WorkerRow(3, 'idle'), const WorkerRow(12, 'parked')];
+      live.timeline = LiveTimeline(now: () => 0)..start(1, 'checkout_page_test.dart');
+      final lines = render(height: 5);
+      expect(lines[3], contains('w02'));
+      expect(lines[3], contains('╺'));
+      expect(lines[3].indexOf('━'), lines[2].indexOf('DONE'));
+      expect(lines[4], contains('w03'));
+      expect(lines[4], contains('parked'));
+      expect(lines.join(), isNot(contains('more')));
+    });
+
+    test('after the final exit only the summary remains', () {
+      live.running.clear();
+      live.snapshot = () => [const WorkerRow(7, 'off')];
+      expect(render(), hasLength(2));
+      expect(render().last, contains('1 off'));
+    });
+
+    test('shared file counts once but only each dispatched batch is assigned', () {
+      live.running[7] = live.running[3]!;
+      live.batchLeft.addAll({3: 1, 7: 2});
+      final lines = render();
+      expect(lines[3], matches('7/18 +2 +1[.]4/32'));
+      expect(lines[4], matches('7/18 +1 +0[.]1/32'));
+    });
+
+    test('replacing a process keeps the slot and drops stale per-process usage', () {
+      live.running.clear();
+      live.snapshot = () => [const WorkerRow(30, 'starting')];
+      expect(render()[3], matches('w01 starting +0 +— +—'));
+    });
+
+    test('extra rechecks do not count as more file work', () {
+      live.running[42] = RunningTest(file: 'a.dart', name: 'recheck', since: now, recheck: true);
+      expect(render()[7], matches('w06 a.dart.*recheck +0 +—'));
+    });
+
+    test('timeline preserves DONE and keeps the resources aligned at different widths', () {
+      live.timeline = LiveTimeline(now: () => 0)..start(0, 'navigation_test.dart');
+      for (var width = 54; width <= 150; width++) {
+        final lines = render(width: width);
+        expect(lines[2], contains('now'));
+        expect(lines[2], contains('T/s'));
+        expect(lines[3], contains('╺'));
+        expect(lines[3].indexOf('━'), lines[2].indexOf('DONE'));
+        expect(lines[3].indexOf('0.21') + 2, lines[2].indexOf('GB'));
+        expect(lines[3].length, width);
+      }
+      expect(render()[3], contains('━━━━────────'));
+      expect(render(width: 55)[3], contains('━━────'));
+      expect(render(width: 53)[2], contains('DONE'));
+    });
+
+    test('short terminals prioritize active slots and narrow ones never wrap', () {
+      live.snapshot = () => [for (var i = 0; i < 13; i++) WorkerRow(i, 'idle')];
+      expect(render(height: 5)[3], contains('w04'));
+      for (final width in [24, 47, 48, 55, 63, 64, 79, 99, 130]) {
+        for (final height in [2, 4, 5, 9, 17, 24]) {
+          final lines = render(width: width, height: height);
+          expect(lines.length, lessThanOrEqualTo(height));
+          for (final line in lines) {
+            expect(line.runes.length, lessThanOrEqualTo(width), reason: line);
+          }
+        }
+      }
+    });
   });
 
   group('StatusLine', () {

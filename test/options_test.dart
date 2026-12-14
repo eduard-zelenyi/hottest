@@ -2,6 +2,17 @@ import 'package:hottest/src/cli/options.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('live rails and the HTML timeline can be used independently or together', () {
+    expect(Options.parse([]).liveTimeline, isFalse);
+    expect(Options.parse(['--timeline']).liveTimeline, isFalse);
+    expect(Options.parse(['--live=timeline']).timelinePath, isNull);
+    expect(Options.parse(['--live=workers']).liveTimeline, isFalse);
+    final options = Options.parse(['--live', 'timeline', '--timeline', '--watch']);
+    expect(options.liveTimeline, isTrue);
+    expect(options.timelinePath, isNotNull);
+    expect(() => Options.parse(['--live=unknown']), throwsA(isA<UsageException>()));
+  });
+
   test('timeline output is opt-in and accepts a custom path', () {
     expect(Options.parse([]).timelinePath, isNull);
     expect(Options.parse(['--timeline']).timelinePath, 'build/hottest/timeline.html');
