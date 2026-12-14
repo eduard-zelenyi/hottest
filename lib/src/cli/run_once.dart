@@ -166,15 +166,13 @@ Future<int> _runOnce(Options options, StatusLine status) async {
   final resourceDir = resourceProfileDirectory;
   final recordTimeline = resourceDir != null || options.timelinePath != null;
   final pool = WorkerPool(sdk, dill, options, testFiles, timelineClock: recordTimeline ? total : null);
-  final monitorResources = recordTimeline || options.autoScaleWorkers;
-  final resourceMonitor = monitorResources
-      ? (ResourceMonitor(
-          clock: total,
-          sampleMemory: options.timelinePath != null,
-          liveWorkers: () => pool.liveWorkerPids,
-          interval: recordTimeline ? const Duration(milliseconds: 250) : const Duration(milliseconds: 500),
-        )..start())
-      : null;
+  // Also with --workers, whose workers are recycled by the memory they use.
+  final resourceMonitor = ResourceMonitor(
+    clock: total,
+    sampleMemory: options.timelinePath != null,
+    liveWorkers: () => pool.liveWorkerPids,
+    interval: recordTimeline ? const Duration(milliseconds: 250) : const Duration(milliseconds: 500),
+  )..start();
   final names = await pool.start();
   status.clear();
   broken = {...broken, ...pool.undeclarable};
@@ -203,14 +201,14 @@ Future<int> _runOnce(Options options, StatusLine status) async {
     phases['coverage'] = phase.elapsedMilliseconds;
     markPhase('coverage');
   }
-  await resourceMonitor?.stop();
+  await resourceMonitor.stop();
   await pool.exit();
   kernelCache.storeTimings();
 
   if (options.timelinePath case final path?) {
-    writeTimeline(path, pool.timeline, resourceMonitor!, pool.workersUsed);
+    writeTimeline(path, pool.timeline, resourceMonitor, pool.workersUsed);
   }
-  if (resourceDir != null && resourceMonitor != null) {
+  if (resourceDir != null) {
     File('$resourceDir/resources.json')
       ..parent.createSync(recursive: true)
       ..writeAsStringSync(
@@ -315,7 +313,7 @@ Future<int> _runOnce(Options options, StatusLine status) async {
           : '';
       stdout.writeln('  ${'sum of test cpu'.padRight(18)} ${cpuMs}ms$utilization');
     }
-    if (resourceMonitor != null && resourceMonitor.samples.isNotEmpty) {
+    if (resourceMonitor.samples.isNotEmpty) {
       final cores = resourceMonitor.cpuCapacity;
       final peakGb = formatRamGb(resourceMonitor.peakRssBytes);
       stdout.writeln(

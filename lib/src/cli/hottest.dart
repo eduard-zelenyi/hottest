@@ -35,7 +35,9 @@ Select tests
 
 Run
   --watch                       Keep running: hot reload saved files and rerun.
-  -j, --workers=<n>             Workers to start, by default 3 per 4 cores.
+  -j, --workers=<n>             Maximum workers. Low memory can reduce this.
+                                Default starts at 3 per 4 cores and adapts.
+                                Watch mode defaults to 4.
                                 Also --concurrency, like flutter test.
   --isolation=<file|test>       file: a file's tests one after another in a fresh
                                 isolate or engine, like flutter test (default).

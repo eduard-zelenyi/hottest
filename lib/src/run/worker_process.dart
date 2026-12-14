@@ -206,6 +206,7 @@ class Worker {
         await kill();
       },
     );
+    lastFile = null;
     return !timedOut;
   }
 
@@ -250,6 +251,13 @@ class Worker {
   /// this worker before the next isolated unit (next test under
   /// `--isolation=test`, next file under `--isolation=file`).
   String? loadedFontsFile;
+
+  /// Flutter engines this process spawned for tests. Their native memory is
+  /// only freed when it exits, also across the reruns of `--watch`.
+  int enginesSpawned = 0;
+
+  /// The file of the last test sent to this worker.
+  String? lastFile;
 
   String get log => _log.toString();
 

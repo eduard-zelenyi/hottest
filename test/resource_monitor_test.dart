@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:hottest/src/processors.dart';
 import 'package:hottest/src/resource_monitor.dart';
 import 'package:hottest/src/windows_resources.dart';
+import 'package:hottest/src/worker_scaler.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -115,9 +116,52 @@ system_usec 23456789
     expect(windowsProcessStat(child.pid), isNull);
   }, testOn: 'windows');
 
+  test('macOS startup does not budget for compressing other apps', () {
+    // At startup there are no workers to subtract from the 1,449,926
+    // anonymous pages in this panic snapshot.
+    const pageSize = 16384;
+    final left = macAvailableMemoryBytes(pageSize: pageSize, free: 914, purgeable: 0, fileBacked: 37);
+    expect(left, 951 * pageSize);
+    expect(affordableWorkers(13, totalMemoryBytes: 64 << 30, availableBytes: left), 1);
+    expect(macAvailableMemoryBytes(pageSize: 1, free: 10, purgeable: 5, fileBacked: 20), 35);
+  });
+
+  test('macOS can measure a live process between batches', () {
+    expect(macFootprintBytes(pid), greaterThan(0));
+    expect(unusedMemoryBytes(), inInclusiveRange(0, availableMemoryBytes()!));
+  }, testOn: 'mac-os');
+
+  test('nested memory limits include sibling usage in the parent', () {
+    final dirs = cgroupDirectories('0::/parent/child');
+    const parent = '/sys/fs/cgroup/parent';
+    final files = {
+      '/proc/meminfo': 'MemAvailable: 256 kB',
+      '$parent/memory.max': '8000',
+      '$parent/memory.current': '7300',
+      '$parent/memory.stat': 'inactive_file 100',
+      '$parent/child/memory.max': '4000',
+      '$parent/child/memory.current': '1000',
+    };
+    expect(tightestMemoryLimit(dirs, (path) => files[path]), 4000);
+    expect(linuxMemoryHeadroom(dirs, (path) => files[path]), 800);
+    files['$parent/memory.max'] = 'max';
+    expect(linuxMemoryHeadroom(dirs, (path) => files[path]), 3000);
+  });
+
   test('Linux used RAM excludes available memory and preserves missing samples', () {
     expect(linuxUsedMemoryBytes('MemTotal: 1024 kB\nMemAvailable: 256 kB'), 768 * 1024);
     expect(linuxUsedMemoryBytes('MemTotal: 1024 kB'), isNull);
+    expect(linuxAvailableMemoryBytes('MemTotal: 1024 kB\nMemAvailable: 256 kB'), 256 * 1024);
+    // A container of 8000 bytes with 7000 in use, 500 of them file cache, on a
+    // host with plenty left.
+    int? inContainer(String max) => linuxAvailableMemoryBytes(
+      'MemAvailable: 256 kB',
+      memoryMax: '$max\n',
+      memoryCurrent: '7000\n',
+      memoryStat: 'anon 6000\ninactive_file 500\n',
+    );
+    expect(inContainer('8000'), 1500);
+    expect(inContainer('max'), 256 * 1024);
     expect(linuxUsedMemoryBytes('MemTotal: 8 kB\nMemAvailable: 10 kB'), isNull);
   });
 
@@ -141,6 +185,8 @@ system_usec 23456789
     expect(monitor.samples.length, greaterThanOrEqualTo(2));
     expect(monitor.samples.first.coordinatorRssBytes, greaterThan(0));
     expect(monitor.samples.first.systemMemoryBytes, greaterThan(0));
+    expect(monitor.samples.first.availableMemoryBytes, inExclusiveRange(0, availableMemoryBytes()!));
+    expect(monitor.samples.first.coordinatorRssBytes, greaterThan(10 * 1024 * 1024));
     final systemSamples = [
       for (final s in monitor.samples)
         if (s.systemCpuCores != null) s.systemCpuCores!,

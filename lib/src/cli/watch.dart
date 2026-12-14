@@ -145,7 +145,7 @@ Future<({String? filter, bool restart})> _watchSession(
   };
 
   phase = Stopwatch()..start();
-  status.show('starting ${options.workers} workers');
+  status.show('starting workers');
   final stopwatch = Stopwatch();
   final pool = WorkerPool(
     sdk,
@@ -157,7 +157,7 @@ Future<({String? filter, bool restart})> _watchSession(
   var names = await pool.start();
   status.clear();
   reportBroken(pool.undeclarable, undeclarable: pool.undeclarable.keys.toSet());
-  stdout.writeln('${options.workers} workers ready in ${phase.elapsedMilliseconds}ms');
+  stdout.writeln('${pool.slots} workers ready in ${phase.elapsedMilliseconds}ms');
 
   var filter = initialFilter;
   Future<void> runSelected() async {
@@ -165,15 +165,15 @@ Future<({String? filter, bool restart})> _watchSession(
     stopwatch
       ..reset()
       ..start();
-    final monitor = options.timelinePath == null
-        ? null
-        : (ResourceMonitor(clock: stopwatch, sampleMemory: true, liveWorkers: () => pool.liveWorkerPids)..start());
-    final results = await pool.runAll(names, filter, resourceMonitor: monitor).whenComplete(() async {
-      await monitor?.stop();
-    });
+    final monitor = ResourceMonitor(
+      clock: stopwatch,
+      sampleMemory: options.timelinePath != null,
+      liveWorkers: () => pool.liveWorkerPids,
+    )..start();
+    final results = await pool.runAll(names, filter, resourceMonitor: monitor).whenComplete(monitor.stop);
     stopwatch.stop();
     if (options.timelinePath case final path?) {
-      writeTimeline(path, pool.timeline, monitor!, pool.workersUsed);
+      writeTimeline(path, pool.timeline, monitor, pool.workersUsed);
     }
     reportFailures(names, results, flutter: sdk.isFlutter);
     reportTearDownCrashes();

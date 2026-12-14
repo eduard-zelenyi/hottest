@@ -2,6 +2,12 @@ import 'package:hottest/src/cli/options.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('two CPUs start two workers in auto mode', () {
+    expect([1, 2, 3, 4, 8, 18].map(initialWorkerCount), [1, 2, 2, 3, 6, 13]);
+    expect(Options.parse(['--workers=1']).workers, 1);
+    expect(Options.parse(['--watch']).workers, 4);
+  });
+
   test('live rails and the HTML timeline can be used independently or together', () {
     expect(Options.parse([]).liveTimeline, isFalse);
     expect(Options.parse(['--timeline']).liveTimeline, isFalse);
