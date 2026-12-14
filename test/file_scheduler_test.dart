@@ -54,6 +54,19 @@ void main() {
     expect(scheduler.isDrained, isTrue);
   });
 
+  test('wakes parked slots when the last file is claimed before its tests drain', () async {
+    final scheduler = FileScheduler({
+      'long_test.dart': [0, 1],
+    }, expectedMs: (_) => null);
+    final changed = scheduler.changed;
+    expect(scheduler.next(0), 0);
+    await changed.timeout(const Duration(seconds: 1));
+    expect(scheduler.isDrained, isFalse);
+    expect(scheduler.claimableWork, 0);
+    expect(scheduler.tryReleaseSlot(0), isFalse);
+    expect(scheduler.tryReleaseSlot(1), isTrue);
+  });
+
   test('drained completes when the last test is taken', () async {
     final scheduler = FileScheduler({
       'a_test.dart': [0, 1],

@@ -130,7 +130,7 @@ Instead of changing how you write tests, `hottest` changes how the runner spends
 ### 1. Warm workers and longest-first scheduling
 `flutter test` starts a new `flutter_tester` OS process for every single test file.
 
-`hottest` starts as a native executable (no `flutter` CLI boot lag), keeps a small pool of warm `flutter_tester` and Dart VM workers alive, and runs each test file in its own fresh lightweight engine or isolate. Using timings from earlier runs, it runs **failed files first** (so you see red immediately) and schedules the **longest files first** so workers finish together. If one giant test file dominates a run while other workers sit idle, `hottest` warns you and suggests splitting it (or opting into `--isolation=test`).
+`hottest` starts as a native executable (no `flutter` CLI boot lag), keeps a small pool of warm `flutter_tester` and Dart VM workers alive, and runs each test file in its own fresh lightweight engine or isolate. Using timings from earlier runs, it runs **failed files first** (so you see red immediately) and schedules the **longest files first** so workers finish together. Once every file has an owner, workers that finish their last file shut down to release memory. Watch mode keeps them ready for the next run. If one giant test file dominates a run, `hottest` warns you and suggests splitting it (or opting into `--isolation=test`).
 
 ### 2. Incremental compilation and two-tier kernel caching
 Instead of compiling each test file separately, `hottest` builds one combined entrypoint and compiles incrementally from the previous kernel, or skips compilation altogether when nothing changed. Test assets are bundled in parallel, and only when `pubspec.yaml`, `pubspec.lock`, or an asset changes.

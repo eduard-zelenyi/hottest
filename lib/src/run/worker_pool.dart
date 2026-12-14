@@ -399,8 +399,12 @@ class WorkerPool {
     _runningConcurrency = concurrency;
     final readySlots = <int>{};
 
+    // A file stays on its owning slot, even when a crash returns a batch.
+    // Once the last file is claimed, no other slot can help with the tail.
+    bool filesClaimed() => isolation == Isolation.file && scheduler.claimableWork == 0;
+
     void rampUp() {
-      if (concurrency.live >= scheduler.workers || scheduler.isDrained) {
+      if (concurrency.live >= scheduler.workers || scheduler.isDrained || filesClaimed()) {
         return;
       }
       concurrency.started();
@@ -486,7 +490,9 @@ class WorkerPool {
         return;
       }
       final hasFailure = results.values.any((r) => !r.passed && !r.skipped);
-      if (!keepsWorkers && !hasFailure) {
+      // Don't hold a process for retries while other files still have
+      // queued tests. Rechecks can borrow a late finisher or start a worker.
+      if (!keepsWorkers && (!scheduler.isDrained || !hasFailure)) {
         await _retire(_workers[slot]);
       } else if (_workers[slot].isIdle) {
         // Snapshot Run-1 coverage before any retry runs on this worker, so
@@ -509,6 +515,9 @@ class WorkerPool {
         readySlots.add(slot);
         var rampUps = 2;
         while (!scheduler.isDrained) {
+          if (!keepsWorkers && filesClaimed() && scheduler.tryReleaseSlot(slot)) {
+            return;
+          }
           if (concurrency.active > scheduler.workers &&
               readySlots.any((other) => other != slot && _workers[other].isReady && !_workers[other].hasExited) &&
               concurrency.tryPark(slot)) {
@@ -527,6 +536,7 @@ class WorkerPool {
             }
             progress.stopped(parkedWorker.id);
             while (!scheduler.isDrained) {
+              if (!keepsWorkers && filesClaimed()) return;
               if (concurrency.tryResume(slot)) {
                 readySlots.add(slot);
                 break;
@@ -717,7 +727,7 @@ class WorkerPool {
     // Known times tell how many workers the tests keep busy, those start
     // right away instead of one test at a time.
     final busy = min(slots, scheduler.remainingMs ~/ 1500);
-    while (concurrency.live < busy && !scheduler.isDrained) {
+    while (concurrency.live < busy && !scheduler.isDrained && !filesClaimed()) {
       rampUp();
     }
     var decisions = scaleDecisions;
