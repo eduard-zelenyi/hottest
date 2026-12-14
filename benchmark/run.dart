@@ -2,9 +2,10 @@
 // fixtures.json. See benchmark/README.md for the rules this script follows.
 //
 //   dart benchmark/run.dart --flutter-root=<sdk> [--fixtures=a,b] \
-//     [--scenarios=warm,edit,cold,watch,cached|none] [--runs=5] \
-//     [--concurrency=8|default] [--ci] [--fixtures-file=top_packages.json]
+//     [--scenarios=warm,edit,cold,watch,cached|none] [--runs=3] \
+//     [--concurrency=default|8] [--ci] [--fixtures-file=top_packages.json]
 //     [--official-args=--experimental-faster-testing] [--official=flutter|very_good]
+//     [--isolation=file|test] [--official-from=<results dir>,...]
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -65,17 +66,21 @@ Future<void> _main(List<String> arguments) async {
   _defaultFlutterRoot = Directory(
     args['flutter-root'] ?? _fail('--flutter-root=<flutter sdk> is required'),
   ).absolute.path;
-  _concurrency = switch (args['concurrency'] ?? '8') {
+  _concurrency = switch (args['concurrency'] ?? 'default') {
     'default' => null,
     final count => int.parse(count),
   };
-  final runs = int.parse(args['runs'] ?? '5');
+  final runs = int.parse(args['runs'] ?? '3');
   // Flags only for flutter test or dart test, like
   // --experimental-faster-testing, comma separated.
   final officialArgs = args['official-args']?.split(',') ?? const <String>[];
   // `very_good` runs `very_good test` of Very Good CLI instead of `flutter
   // test`, which bundles all test files into one, in one isolate.
   final officialRunner = args['official'] ?? 'flutter';
+  final isolation = args['isolation'] ?? 'file';
+  // Results of earlier runs whose flutter test numbers are used again, so
+  // only hottest runs. A later directory wins.
+  final officialFrom = args['official-from']?.split(',') ?? const <String>[];
   final fixturesDir = Directory(args['fixtures-dir'] ?? '${_benchmarkDir.path}/.fixtures').absolute.path;
   final fixturesFile = fixturesFileOf(args['fixtures-file']);
   final all = jsonDecode(fixturesFile.readAsStringSync()) as Map<String, dynamic>;
@@ -136,6 +141,8 @@ Future<void> _main(List<String> arguments) async {
     'concurrency': _concurrency ?? 'default',
     if (officialArgs.isNotEmpty) 'official_args': officialArgs,
     'official': officialRunner,
+    'isolation': isolation,
+    if (officialFrom.isNotEmpty) 'official_from': officialFrom,
     // What each runner picks without a flag: test_core takes half the
     // logical CPUs, hottest 3 per 4 of those it may use. Every hottest trial
     // records the workers it ran on.
@@ -195,6 +202,7 @@ Future<void> _main(List<String> arguments) async {
     final hottestBase = [
       _hottest,
       if (_concurrency != null) '--workers=$_concurrency',
+      '--isolation=$isolation',
       '--allow-network',
       if (isDart) '--dart-binary=$flutterRoot/bin/dart',
       ...runnerArgs,
@@ -217,6 +225,7 @@ Future<void> _main(List<String> arguments) async {
       'commit': await _capture(['git', '-C', root, 'rev-parse', 'HEAD']),
     };
     (results['fixtures'] as Map<String, dynamic>)[name] = out;
+    final earlier = officialFrom.isEmpty ? null : _earlierOfficial(officialFrom, name, results, out, scenarios);
     var editCount = 0;
     void editSource() =>
         edit!.writeAsBytesSync([...original!, ...utf8.encode('\nint benchmarkEdit${++editCount}() => $editCount;\n')]);
@@ -248,18 +257,20 @@ Future<void> _main(List<String> arguments) async {
       // answers of Skia Gold, and the counts every later run must match.
       // Their reports tell whether both ran the same tests with the same
       // outcome, not only as many.
-      final officialReport = '${_logDir.path}/$name-reference-official.json';
+      final officialReport = earlier?['report'] as String? ?? '${_logDir.path}/$name-reference-official.json';
       final hottestReport = '${_logDir.path}/$name-reference-hottest.json';
-      final reference = await _run(name, 'reference', [...official, '--file-reporter=json:$officialReport'], root);
+      final expected = earlier == null
+          ? (await _run(name, 'reference', [...official, '--file-reporter=json:$officialReport'], root)).counts
+          : (earlier['expected'] as Map<String, dynamic>).cast<String, int>();
       await _run(name, 'reference', [...hottest, '--file-reporter=json:$hottestReport'], root);
-      out['expected'] = reference.counts;
+      out['expected'] = expected;
       final differences = _differences(root, officialReport, hottestReport);
       out['same_tests'] = differences.isEmpty;
       if (differences.isNotEmpty) {
         out['test_differences'] = differences.length;
         out['test_differences_sample'] = differences.take(20).toList();
       }
-      stdout.writeln('$name: ${reference.counts}${differences.isEmpty ? '' : ', ${differences.length} tests differ'}');
+      stdout.writeln('$name: $expected${differences.isEmpty ? '' : ', ${differences.length} tests differ'}');
 
       for (final scenario in scenarios) {
         Future<void> Function()? prepare;
@@ -313,8 +324,9 @@ Future<void> _main(List<String> arguments) async {
           hottest,
           runs,
           prepare,
-          reference.counts,
+          expected,
           sameTests: differences.isEmpty,
+          earlierOfficial: earlier?[scenario] as Map<String, dynamic>?,
         );
         save();
       }
@@ -339,6 +351,57 @@ Future<void> _main(List<String> arguments) async {
   _printTable(results);
 }
 
+/// The `flutter test` side of [name] from earlier results: its `expected`
+/// counts, the path of its reference `report` and its row of each scenario.
+///
+/// Fails when they come from another machine, SDK, commit or parallelism,
+/// which would compare more than the runners.
+Map<String, dynamic> _earlierOfficial(
+  List<String> directories,
+  String name,
+  Map<String, dynamic> results,
+  Map<String, dynamic> fixture,
+  List<String> scenarios,
+) {
+  Map<String, Object?> setup(Map<String, dynamic> results, Map<String, dynamic> fixture) => {
+    'cpu': (results['machine'] as Map<String, dynamic>)['cpu'],
+    'logical_cpus': (results['machine'] as Map<String, dynamic>)['logical_cpus'],
+    'flutter':
+        (jsonDecode((fixture['flutter'] ?? results['flutter']) as String) as Map<String, dynamic>)['frameworkRevision'],
+    'commit': fixture['commit'],
+    for (final key in ['concurrency', 'official', 'ci']) key: results[key],
+    'official_args': '${results['official_args']}',
+  };
+  final now = setup(results, fixture);
+  final official = <String, dynamic>{};
+  for (final directory in directories) {
+    final earlier = jsonDecode(File('$directory/results.json').readAsStringSync()) as Map<String, dynamic>;
+    final row = (earlier['fixtures'] as Map<String, dynamic>)[name] as Map<String, dynamic>?;
+    if (row == null || row['expected'] == null) {
+      continue;
+    }
+    for (final MapEntry(:key, :value) in setup(earlier, row).entries) {
+      if (value != now[key]) {
+        _fail('$directory ran $name with $key $value, not ${now[key]}');
+      }
+    }
+    official['expected'] = row['expected'];
+    official['report'] = '$directory/logs/$name-reference-official.json';
+    for (final scenario in scenarios) {
+      if ((row[scenario] as Map<String, dynamic>?)?['official'] case final Map<String, dynamic> it) {
+        official[scenario] = it;
+      }
+    }
+  }
+  for (final scenario in scenarios) {
+    // watch times flutter test on one file, inside its own loop.
+    if (official[scenario] == null || scenario == 'watch') {
+      _fail('--official-from has no $scenario of $name');
+    }
+  }
+  return official;
+}
+
 /// Runs both commands [runs] times, alternating which one goes first in each
 /// round, so drift in machine state hits both alike.
 Future<Map<String, dynamic>> _compare(
@@ -351,12 +414,13 @@ Future<Map<String, dynamic>> _compare(
   Future<void> Function()? prepare,
   Map<String, int>? expected, {
   required bool sameTests,
+  Map<String, dynamic>? earlierOfficial,
 }) async {
-  final rows = {'official': <_Run>[], 'hottest': <_Run>[]};
+  final rows = {if (earlierOfficial == null) 'official': <_Run>[], 'hottest': <_Run>[]};
   final slept = {'official': <_Run>[], 'hottest': <_Run>[]};
   for (var round = 0; round < runs; round++) {
     final order = round.isEven ? ['official', 'hottest'] : ['hottest', 'official'];
-    for (final runner in order) {
+    for (final runner in order.where(rows.containsKey)) {
       await prepare?.call();
       var run = await _run(name, scenario, runner == 'official' ? official : hottest, root);
       // A run the machine slept through measured the sleep, it runs again.
@@ -376,6 +440,7 @@ Future<Map<String, dynamic>> _compare(
     }
   }
   return {
+    'official': ?earlierOfficial,
     for (final MapEntry(:key, :value) in rows.entries)
       key: {
         'command': [
@@ -568,6 +633,11 @@ bool _sameCounts(Map<String, int>? a, Map<String, int>? b) {
   return a['passed'] == b['passed'] && a['skipped'] == b['skipped'] && a['failed'] == b['failed'];
 }
 
+/// A command line of a test process of either runner. The hottest executable
+/// is `<cache>/native/hottest-<cksum>`, not a checkout named like
+/// `hottest-0470542`.
+final _testProcess = RegExp(r'flutter_tester|frontend_server|/native/hottest-[0-9]+( |$)|flutter_tools\.snapshot');
+
 /// Waits until no test process of either runner is left, like the package
 /// kernels hottest compiles after it exited, so no run pays for another.
 Future<void> _waitIdle() async {
@@ -576,13 +646,13 @@ Future<void> _waitIdle() async {
   }
   final deadline = DateTime.now().add(const Duration(minutes: 10));
   while (DateTime.now().isBefore(deadline)) {
-    final result = await Process.run('pgrep', [
-      '-f',
-      // The hottest executable is `<cache>/native/hottest-<cksum>`, not a
-      // checkout named like `hottest-0470542`.
-      'flutter_tester|frontend_server|/native/hottest-[0-9]+( |\$)|flutter_tools.snapshot',
-    ]);
-    if ((result.stdout as String).trim().isEmpty) {
+    final result = await Process.run('ps', ['-axo', 'command=']);
+    final busy = (result.stdout as String)
+        .split('\n')
+        .where(_testProcess.hasMatch)
+        // An IDE's `flutter daemon` idles for days and runs no tests.
+        .where((command) => !command.contains('flutter_tools.snapshot daemon'));
+    if (busy.isEmpty) {
       return;
     }
     await Future<void>.delayed(const Duration(milliseconds: 200));

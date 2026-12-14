@@ -25,6 +25,16 @@ on:
       flutter:
         description: Flutter version, a tag of flutter/flutter
         default: '3.50.1'
+      isolations:
+        description: Modes of hottest, space separated, one after another in the same job
+        default: file test
+      official_run:
+        description: Id of an earlier run of this workflow whose flutter test numbers are used again, empty to run flutter test
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   fixtures:
@@ -60,6 +70,23 @@ jobs:
       BENCHMARK_RUNNER: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - name: flutter test results of run ${{ inputs.official_run }}
+        if: inputs.official_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.official_run }} --dir "$RUNNER_TEMP/official" \
+            --name results-${{ matrix.fixture }}-${{ matrix.runner }}-${{ matrix.concurrency }}
+          results=$(dirname "$RUNNER_TEMP"/official/*/results.json)
+          echo "OFFICIAL_FROM=$results" >> "$GITHUB_ENV"
+          # Runners of one label have different CPUs, whose times do not
+          # compare. Rerun the failed job until it gets the same one.
+          earlier=$(jq -r .machine.cpu "$results/results.json")
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | sed 's/.*: //')
+          if [ "$cpu" != "$earlier" ]; then
+            echo "::error::Ran on $earlier, this is $cpu"
+            exit 1
+          fi
       - name: Flutter ${{ inputs.flutter }}
         run: |
           # A git checkout, which run.dart patches for Skia Gold and restores.
@@ -84,9 +111,16 @@ jobs:
         run: |
           concurrency=${{ matrix.concurrency }}
           if [ "$concurrency" = cpus ]; then concurrency=$(nproc); fi
-          dart benchmark/run.dart --flutter-root="$FLUTTER_ROOT_DIR" --ci \
-            --fixtures-file=${{ inputs.fixtures_file }} --fixtures=${{ matrix.fixture }} \
-            --scenarios=${{ inputs.scenarios }} --runs=${{ inputs.runs }} --concurrency=$concurrency
+          for isolation in ${{ inputs.isolations }}; do
+            dart benchmark/run.dart --flutter-root="$FLUTTER_ROOT_DIR" --ci \
+              --fixtures-file=${{ inputs.fixtures_file }} --fixtures=${{ matrix.fixture }} \
+              --scenarios=${{ inputs.scenarios }} --runs=${{ inputs.runs }} --concurrency=$concurrency \
+              --isolation=$isolation ${OFFICIAL_FROM:+"--official-from=$OFFICIAL_FROM"}
+            # The next mode is compared with the same flutter test runs.
+            if [ -z "$OFFICIAL_FROM" ] && [ "${{ inputs.scenarios }}" != none ]; then
+              OFFICIAL_FROM=$(dirname "$PWD"/benchmark/results/*/results.json)
+            fi
+          done
       - if: always()
         run: rm -rf benchmark/results/*/xdg_cache
       - if: always()
