@@ -115,6 +115,8 @@ The compiler and asset caches were warm. Both modes had matching pass and skip c
 | --- | ---: | ---: | ---: | ---: | ---: |
 | plezy | 8,508 / 7 | 66.028 s | 7 | 92.032 s | 7 |
 | zulip | 3,903 / 22 | 38.796 s | 6 | 47.026 s | 7 |
+| mhabit | 2,649 / 20 | 66.482 s | 7 | 73.847 s | 7 |
+| wger | 2,200 / 0 | 42.083 s | 7 | 45.434 s | 7 |
 
 See the [individual measurements](benchmark/samples.csv) and [Windows fixture patches](benchmark/README.md#patches).
 
