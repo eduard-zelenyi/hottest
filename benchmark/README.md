@@ -84,7 +84,14 @@ Without them those tests fail, and the package has no valid sample on that machi
 
 [Individual measurements for the README](samples.csv) include the saved Flutter baselines and both hottest isolation modes.
 The `source` column identifies the local results directory or GitHub Actions run. Only rows with `included=yes` contribute to the medians.
-The ten Apple M1 Max rows have `included=no` because each mode ran once per app. All ten runs passed and used cached compilation and assets.
+The Apple M1 Max and Windows rows have `included=no` because each mode ran once per app. These runs passed and used cached compilation and assets.
+
+### Linux CPU quota experiment
+
+[Raw timings](linux-cpu-quotas.csv) record one warm run per mode and CPU quota on [`e208975`](https://github.com/passsy/hottest/commit/e2089751f075c82c9676abd8216e97c052555b09).
+An Ubuntu ARM64 VM on the M5 Max had 16 virtual CPUs and 36 GiB of RAM. Linux cgroup quotas limited CPU time to the equivalent of 2, 4, 8 or 16 CPUs while all 16 remained visible.
+Each app used default autoscaling, the pinned SDK and fixtures, and `CI=true`. These results are separate from the native and CI measurements.
+Lotti has no two-CPU pair. Test isolation failed before discovery because the file list exceeded the Linux environment variable limit, and file isolation did not run at that quota.
 
 ## Patches
 

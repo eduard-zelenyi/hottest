@@ -105,6 +105,19 @@ Both modes passed 66,835 tests and skipped 231 across the five suites.
 After warming the caches, we timed file isolation first and test isolation second on [`e208975`](https://github.com/passsy/hottest/commit/e2089751f075c82c9676abd8216e97c052555b09) with default autoscaling and `CI=true`.
 These [single runs](benchmark/samples.csv) are separate from the M5 Max and CI medians.
 
+### Windows on AMD Ryzen 7 7840HS
+
+One warm run per mode on Windows with 8 physical cores, 16 logical processors and 15.3 GiB of RAM.
+Both modes used default autoscaling on [`d9efb98`](https://github.com/passsy/hottest/commit/d9efb9811c62398effb2d13d169c8bc8f50aafec) with `CI=true`.
+The compiler and asset caches were warm. Both modes had matching pass and skip counts with no failures or flakes.
+
+| App | Passed / skipped | File | File workers | Test | Test workers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| plezy | 8,508 / 7 | 66.028 s | 7 | 92.032 s | 7 |
+| zulip | 3,903 / 22 | 38.796 s | 6 | 47.026 s | 7 |
+
+See the [individual measurements](benchmark/samples.csv) and [Windows fixture patches](benchmark/README.md#patches).
+
 ### GitHub Actions
 
 **Cached.** Keep build outputs and caches but give source files new modification times to simulate a fresh checkout. See [On CI, with a cache](#on-ci-with-a-cache).
