@@ -124,18 +124,28 @@ class LogProgress implements Progress {
   late final Timer _timer;
   final StatusLine _waiting;
 
-  int _total = 0;
-  int _done = 0;
-  int _failed = 0;
+  /// The counts, and the pools for the time left.
+  final LiveState _state = LiveState();
 
-  /// The counts of the last line, to print only what changed.
+  /// What the cores and memory of the machine hold, when measured.
+  double? cpuCapacity;
+  ResourceSample? Function()? resources;
+
+  /// The worker processes, and how many of them automatic scaling paused.
+  ({int live, int parked})? Function()? workers;
+
+  /// The counts of the last line, to print only what changed. CPU and
+  /// memory change with each sample, they alone don't make a line.
   String? _lastCounts;
 
   /// The test each worker runs.
   final Map<WorkerId, _SlowTest> _running = {};
 
   @override
-  void queued(PoolId pool, int count, Duration expected, int workers) => _total += count;
+  void queued(PoolId pool, int count, Duration expected, int workers) {
+    _state.total += count;
+    _state.pools[pool] = PoolLoad(count: count, expected: expected, workers: workers);
+  }
 
   @override
   void started(WorkerId worker, String file, String name) => busy(worker, file, quoteTestName(name));
@@ -151,18 +161,36 @@ class LogProgress implements Progress {
     reportSlow();
   }
 
-  /// How many tests finished, failed and run, unless that is what the last
-  /// line said.
+  /// How many tests finished, failed and run, with the time left, the
+  /// workers, CPU and memory, unless the counts are what the last line said.
   void reportCounts() {
-    if (_total == 0 && _running.isEmpty) {
+    if (_state.total == 0 && _running.isEmpty) {
       return;
     }
-    final counts = '$_done/$_total done, $_failed failed, ${_running.length} running';
+    final workers = this.workers?.call();
+    final counts = [
+      '${_state.done}/${_state.total} done, ${_state.failed} failed, ${_running.length} running',
+      if (workers != null)
+        '${workers.live} ${workers.live == 1 ? 'worker' : 'workers'}${workers.parked > 0 ? ' (${workers.parked} parked)' : ''}',
+    ].join('  ');
     if (counts == _lastCounts) {
       return;
     }
     _lastCounts = counts;
-    message('$counts  (${formatDuration(now().difference(_start))})');
+    final left = _remaining(_state);
+    final sample = resources?.call();
+    final capacity = cpuCapacity;
+    message(
+      [
+        counts,
+        if (left != null) '~${formatDuration(left)} left',
+        if (sample != null && capacity != null)
+          '${formatCpu(sample.cpuCores + sample.coordinatorCpuCores, capacity)} cores',
+        if (sample != null) '${formatRamGb(sample.rssBytes + sample.coordinatorRssBytes)} GB',
+        if (sample?.availableMemoryBytes case final free?) '${formatRamGb(free)} GB free',
+        '(${formatDuration(now().difference(_start))})',
+      ].join('  '),
+    );
   }
 
   /// Prints the tests that run longer than [slowAfter], again each
@@ -192,9 +220,9 @@ class LogProgress implements Progress {
     List<String> errors = const [],
   }) {
     _running.remove(worker);
-    _done++;
+    _state.finish(outcome);
+    _state.pools[pool]?.finish(took: took, expected: expected);
     if (outcome == TestOutcome.failed || outcome == TestOutcome.flaky) {
-      _failed++;
       message('✗ $file ${quoteTestName(name)} (${formatDuration(took)})');
       for (final error in errors) {
         message(error.trimRight().split('\n').map((line) => line.isEmpty ? '' : '  $line').join('\n'));

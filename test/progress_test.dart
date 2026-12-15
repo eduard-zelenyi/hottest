@@ -179,7 +179,36 @@ void main() {
       finish('first', TestOutcome.passed);
       clock = clock.add(const Duration(seconds: 1));
       progress.reportCounts();
-      expect(await output(), ['0/3 done, 0 failed, 1 running  (1.0s)', '1/3 done, 0 failed, 0 running  (3.0s)']);
+      expect(await output(), [
+        '0/3 done, 0 failed, 1 running  (1.0s)',
+        '1/3 done, 0 failed, 0 running  ~1.2s left  (3.0s)',
+      ]);
+    });
+
+    test('adds the time left, the workers, CPU and memory, which alone make no line', () async {
+      var cores = 11.0;
+      progress.cpuCapacity = 18;
+      progress.resources = () => ResourceSample(
+        tMs: 0,
+        cpuCores: cores,
+        rssBytes: 9200000000,
+        coordinatorCpuCores: 0.2,
+        coordinatorRssBytes: 200000000,
+        workers: const {},
+        availableMemoryBytes: 3100000000,
+      );
+      progress.workers = () => (live: 8, parked: 2);
+      progress
+        ..queued(const PoolId(0), 4, const Duration(seconds: 8), 2)
+        ..started(const WorkerId(3), 'a_test.dart', 'first');
+      finish('first', TestOutcome.passed);
+      clock = clock.add(const Duration(seconds: 1));
+      progress.reportCounts();
+      cores = 3;
+      progress.reportCounts();
+      expect(await output(), [
+        '1/4 done, 0 failed, 0 running  8 workers (2 parked)  ~4.0s left  11.2/18 cores  9.40 GB  3.10 GB free  (1.0s)',
+      ]);
     });
 
     test('prints a failure with its errors as it happens', () async {

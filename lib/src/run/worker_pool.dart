@@ -82,6 +82,12 @@ class WorkerPool {
   WorkerConcurrency? _runningConcurrency;
   int get liveSlots => _runningConcurrency?.live ?? 0;
 
+  /// The worker processes of the running tests, null between runs.
+  ({int live, int parked})? get workerCounts => switch (_runningConcurrency) {
+    final concurrency? => (live: concurrency.live, parked: concurrency.live - concurrency.active),
+    null => null,
+  };
+
   /// The tests of the program, in declaration order.
   List<Declaration> declarations = const [];
 
@@ -268,21 +274,30 @@ class WorkerPool {
     ResourceMonitor? displayMonitor;
     final Map<int, TestResult> results;
     try {
-      if (progress is LiveProgress) {
-        final monitor =
-            resourceMonitor ??
-            (displayMonitor = ResourceMonitor(
-              clock: Stopwatch()..start(),
-              liveWorkers: () => liveWorkerPids,
-              interval: const Duration(milliseconds: 500),
-              keepHistory: false,
-            )..start());
-        progress.state.cpuCapacity = monitor.cpuCapacity;
-        progress.state.resources = () {
-          final sample = monitor.samples.lastOrNull;
-          if (sample == null || monitor.clock.elapsedMilliseconds - sample.tMs > 2000) return null;
-          return sample;
-        };
+      final monitor =
+          resourceMonitor ??
+          (displayMonitor = ResourceMonitor(
+            clock: Stopwatch()..start(),
+            liveWorkers: () => liveWorkerPids,
+            interval: const Duration(milliseconds: 500),
+            keepHistory: false,
+          )..start());
+      ResourceSample? latest() {
+        final sample = monitor.samples.lastOrNull;
+        if (sample == null || monitor.clock.elapsedMilliseconds - sample.tMs > 2000) return null;
+        return sample;
+      }
+
+      switch (progress) {
+        case LiveProgress(:final state):
+          state
+            ..cpuCapacity = monitor.cpuCapacity
+            ..resources = latest;
+        case LogProgress():
+          progress
+            ..cpuCapacity = monitor.cpuCapacity
+            ..resources = latest
+            ..workers = () => workerCounts;
       }
       results = await _runAll(names, filter, progress, resourceMonitor: resourceMonitor);
     } finally {

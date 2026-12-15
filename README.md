@@ -324,7 +324,7 @@ A rolling timeline runs beside each file bar, `--live=workers` hides it. Each ch
 
 **CPU** shows active cores divided by available cores, so `16.4/32` means 16.4 cores in use out of 32. Memory is resident memory (RSS) in GB. The total includes the coordinator and all sampled workers, so shared pages can count more than once. **AGE** is the time spent on the current test.
 
-On CI (`CI` is set) and when the output is redirected, hottest prints a log instead, which `--live=log` also shows in a terminal. Each startup step gets a line with its time, compiling also with where the kernel came from. During the tests, a line each second counts the finished, failed and running tests when they changed. A failure prints with its errors as it happens, a scaling step with its reason, and a test running longer than 20 s gets a line, again every 10 s until it ends.
+On CI (`CI` is set) and when the output is redirected, hottest prints a log instead, which `--live=log` also shows in a terminal. Each startup step gets a line with its time, compiling also with where the kernel came from. During the tests, a line each second counts the finished, failed and running tests and the workers, with the time left, CPU and memory, when the counts changed. A failure prints with its errors as it happens, a scaling step with its reason, and a test running longer than 20 s gets a line, again every 10 s until it ends.
 
 Standard flags match `flutter test` and `dart test`: `--total-shards`, `--shard-index`, `--test-randomize-ordering-seed`, `--file-reporter=json:<path>`, `--file-reporter=junit:<path>`, `--coverage`, `--dart-define`, `--flutter-command="puro flutter"`, and more. Run `hottest --help` for the full list.
 
