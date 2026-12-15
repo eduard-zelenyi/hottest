@@ -7,6 +7,7 @@ import 'package:hottest/src/cli/update.dart';
 import 'package:hottest/src/cli/watch.dart';
 import 'package:hottest/src/compile/package_kernel_cache.dart';
 import 'package:hottest/src/embedded_sources.dart';
+import 'package:hottest/src/progress.dart';
 import 'package:hottest/src/project/paths.dart';
 import 'package:hottest/src/project/sdk.dart';
 
@@ -57,8 +58,10 @@ Report
   --verbose                     Print where the time went.
   --coverage                    Write coverage/lcov.info.
   --coverage-path=<path>        Write the coverage there instead.
-  --live=<timeline|workers>     Show worker progress with a rolling test timeline
+  --live=<timeline|workers|log> Show worker progress with a rolling test timeline
                                 (default) or without, in interactive terminals.
+                                log prints the plain log of CI and pipes, a line
+                                per second, failures, scaling and slow tests.
   --timeline                    Write build/hottest/timeline.html with test spans,
                                 worker CPU and memory. Refreshes on watch runs.
   --timeline-path=<path>        Write the timeline there instead.
@@ -104,6 +107,7 @@ Future<void> runHottest(List<String> args) async {
       return;
     }
     hottestArguments = args;
+    printsLog = options.liveLog;
     final sdk = Sdk.locate(options.sdk);
     // Once at startup, a watch session that restarts reports it instead.
     checkPackageConfigCurrent(packageConfig: packageConfigPath, package: Directory.current.path);

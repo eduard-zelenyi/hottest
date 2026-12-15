@@ -113,46 +113,118 @@ void main() {
     expect(formatDuration(const Duration(seconds: 125)), '2m05s');
   });
 
-  test('names a test that runs longer than 30 seconds, again every 30 seconds', () async {
-    final lines = <String>[];
-    final controller = StreamController<List<int>>();
-    final done = () async {
-      await for (final text in controller.stream.transform(utf8.decoder)) {
-        lines.add(text);
-      }
-    }();
-    var now = DateTime(2026);
-    final sink = IOSink(controller.sink);
-    final progress = DotProgress(sink, now: () => now)..started(const WorkerId(3), 'a_test.dart', 'hangs');
+  group('LogProgress', () {
+    late List<String> lines;
+    late DateTime clock;
+    late IOSink sink;
+    late Future<void> written;
+    late LogProgress progress;
 
-    now = now.add(const Duration(seconds: 29));
-    progress.reportSlow();
-    now = now.add(const Duration(seconds: 2));
-    progress.reportSlow();
-    progress.reportSlow();
-    now = now.add(const Duration(seconds: 30));
-    progress.reportSlow();
-    progress.finished(
-      const WorkerId(3),
-      'a_test.dart',
-      'hangs',
-      TestOutcome.passed,
-      Duration.zero,
-      pool: const PoolId(0),
-      expected: Duration.zero,
-    );
-    now = now.add(const Duration(minutes: 5));
-    progress
-      ..reportSlow()
-      ..done();
-    await sink.close();
-    await done;
+    setUp(() {
+      lines = [];
+      clock = DateTime(2026);
+      final controller = StreamController<List<int>>();
+      written = controller.stream.transform(utf8.decoder).forEach(lines.add);
+      sink = IOSink(controller.sink);
+      progress = LogProgress(sink, now: () => clock);
+    });
 
-    expect(lines.join().trim().split('\n'), [
-      '⏳ still running after 31.0s: a_test.dart "hangs" (worker 3)',
-      '⏳ still running after 1m01s: a_test.dart "hangs" (worker 3)',
-      '.',
-    ]);
+    Future<List<String>> output() async {
+      progress.done();
+      await sink.close();
+      await written;
+      return lines.join().trim().split('\n');
+    }
+
+    void finish(String name, TestOutcome outcome, {List<String> errors = const []}) {
+      progress.finished(
+        const WorkerId(3),
+        'a_test.dart',
+        name,
+        outcome,
+        const Duration(milliseconds: 1200),
+        pool: const PoolId(0),
+        expected: Duration.zero,
+        errors: errors,
+      );
+    }
+
+    test('names a test that runs longer than 20 seconds, again every 10 seconds', () async {
+      progress.started(const WorkerId(3), 'a_test.dart', 'hangs');
+      clock = clock.add(const Duration(seconds: 19));
+      progress.reportSlow();
+      clock = clock.add(const Duration(seconds: 2));
+      progress
+        ..reportSlow()
+        ..reportSlow();
+      clock = clock.add(const Duration(seconds: 10));
+      progress.reportSlow();
+      finish('hangs', TestOutcome.passed);
+      clock = clock.add(const Duration(minutes: 5));
+      progress.reportSlow();
+      expect(await output(), [
+        '⏳ still running after 21.0s: a_test.dart "hangs" (worker 3)',
+        '⏳ still running after 31.0s: a_test.dart "hangs" (worker 3)',
+      ]);
+    });
+
+    test('counts finished, failed and running tests, a line only when they change', () async {
+      progress
+        ..queued(const PoolId(0), 3, Duration.zero, 2)
+        ..started(const WorkerId(3), 'a_test.dart', 'first');
+      clock = clock.add(const Duration(seconds: 1));
+      progress.reportCounts();
+      clock = clock.add(const Duration(seconds: 1));
+      progress.reportCounts();
+      finish('first', TestOutcome.passed);
+      clock = clock.add(const Duration(seconds: 1));
+      progress.reportCounts();
+      expect(await output(), [
+        '0/3 done, 0 failed, 1 running  (1.0s)',
+        '1/3 done, 0 failed, 0 running  ~1.2s left  (3.0s)',
+      ]);
+    });
+
+    test('adds the time left, the workers, CPU and memory, which alone make no line', () async {
+      var cores = 11.0;
+      progress.cpuCapacity = 18;
+      progress.resources = () => ResourceSample(
+        tMs: 0,
+        cpuCores: cores,
+        rssBytes: 9200000000,
+        coordinatorCpuCores: 0.2,
+        coordinatorRssBytes: 200000000,
+        workers: const {},
+        availableMemoryBytes: 3100000000,
+      );
+      progress.workers = () => (live: 8, parked: 2);
+      progress
+        ..queued(const PoolId(0), 4, const Duration(seconds: 8), 2)
+        ..started(const WorkerId(3), 'a_test.dart', 'first');
+      finish('first', TestOutcome.passed);
+      clock = clock.add(const Duration(seconds: 1));
+      progress.reportCounts();
+      cores = 3;
+      progress.reportCounts();
+      expect(await output(), [
+        '1/4 done, 0 failed, 0 running  8 workers (2 parked)  ~4.0s left  11.2/18 cores  9.40 GB  3.10 GB free  (1.0s)',
+      ]);
+    });
+
+    test('prints a failure with its errors as it happens', () async {
+      finish('breaks', TestOutcome.failed, errors: ['Expected: 1\n  Actual: 2', '#0 main (a_test.dart:3)']);
+      expect(await output(), [
+        '✗ a_test.dart "breaks" (1.2s)',
+        '  Expected: 1',
+        '    Actual: 2',
+        '  #0 main (a_test.dart:3)',
+      ]);
+    });
+
+    test('says when the workers scale and why', () async {
+      progress.scaled(4, 6, 'the CPU has room');
+      expect(await output(), ['workers 4 → 6, the CPU has room']);
+    });
   });
 
   test('while no test runs the live view says what it waits for', () {
@@ -316,14 +388,19 @@ void main() {
       return text;
     }
 
-    test('in a log, a step gets a line once it takes a while, and only one', () async {
+    test('in a log, a step gets a line once it takes a while, and one with what it took', () async {
       final text = await output((status) {
         status
           ..show('compiling 3 test files')
           ..tick()
+          ..describe('compiling 3 test files, from ~/.cache')
+          ..note('a note')
           ..show('starting workers');
       }, live: false);
-      expect(text, 'compiling 3 test files…\nstarting workers…\n');
+      expect(
+        text.replaceAll(RegExp(r'\d+ms'), '0ms'),
+        'compiling 3 test files…\na note\ncompiling 3 test files, from ~/.cache: 0ms\nstarting workers…\nstarting workers: 0ms\n',
+      );
     });
 
     test('in a terminal, the line redraws in place and disappears', () async {

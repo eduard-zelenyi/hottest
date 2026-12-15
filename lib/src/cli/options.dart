@@ -94,6 +94,7 @@ class Options {
     required this.coveragePath,
     this.timelinePath,
     this.liveTimeline = true,
+    this.liveLog = false,
     required this.allowNetwork,
     required this.sdk,
     this.fillPackageKernelsAfter,
@@ -159,9 +160,10 @@ class Options {
       coveragePath: value('coverage-path') ?? (args.flag('coverage') ? 'coverage/lcov.info' : null),
       liveTimeline: switch (value('live')) {
         null || 'timeline' => true,
-        'workers' => false,
-        final other => throw UsageException('--live takes workers or timeline, got $other'),
+        'workers' || 'log' => false,
+        final other => throw UsageException('--live takes timeline, workers or log, got $other'),
       },
+      liveLog: value('live') == 'log',
       timelinePath: value('timeline-path') ?? (args.flag('timeline') ? 'build/hottest/timeline.html' : null),
       sdk: () {
         final requested = [
@@ -250,6 +252,9 @@ class Options {
   final String? coveragePath;
   final String? timelinePath;
   final bool liveTimeline;
+
+  /// `--live=log`: the log a CI run prints, also in a terminal.
+  final bool liveLog;
 
   /// Tests may reach the network, see `_NoNetwork` in the worker.
   final bool allowNetwork;

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- On CI and in redirected output, hottest prints a log instead of a dot per test, and `--live=log` shows it in a terminal.
+  Each startup step says what it took, compiling also where the kernel came from.
+  A line each second counts the finished, failed and running tests and the workers, with the time left, CPU and memory. Failures print with their errors as they happen, scaling steps with their reason, and a test that runs longer than 20 s gets a line every 10 s.
+
 - On two CPUs, automatic scaling starts with two workers when there are enough files and memory for both.
 
 - **Breaking** Every test runs in a fresh isolate or engine of its own by default (`--isolation=test`), so a test passes or fails the same, whichever tests ran before it and whichever worker runs it.

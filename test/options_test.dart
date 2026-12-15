@@ -16,6 +16,9 @@ void main() {
     final options = Options.parse(['--live', 'timeline', '--timeline', '--watch']);
     expect(options.liveTimeline, isTrue);
     expect(options.timelinePath, isNotNull);
+    expect(Options.parse(['--live=log']).liveLog, isTrue);
+    expect(Options.parse(['--live=log']).liveTimeline, isFalse);
+    expect(Options.parse([]).liveLog, isFalse);
     expect(() => Options.parse(['--live=unknown']), throwsA(isA<UsageException>()));
   });
 

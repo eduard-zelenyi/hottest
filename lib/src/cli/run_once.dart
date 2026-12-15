@@ -129,6 +129,11 @@ Future<int> _runOnce(Options options, StatusLine status) async {
         }
       }
     }
+    status.describe(switch (compileLabel) {
+      'compile' => 'compiling ${testFiles.length} test files',
+      final label =>
+        'compiling ${testFiles.length} test files, ${label.substring('compile ('.length, label.length - 1)}',
+    });
     final compiled = await compileTestFiles(sdk, dill, options, testFiles);
     final compiler = compiled.compiler;
     broken = compiled.broken;
@@ -150,6 +155,11 @@ Future<int> _runOnce(Options options, StatusLine status) async {
         await fillPackageKernelsInBackground();
       }
     }
+  }
+  if (upToDate) {
+    // Ends the scan, whose line comes first.
+    status.clear();
+    status.note('compiling: nothing to do, no source changed since the last run');
   }
   phases[compileLabel] = phase.elapsedMilliseconds;
   markPhase(compileLabel);
