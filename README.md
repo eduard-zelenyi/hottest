@@ -312,6 +312,7 @@ hottest                               # run all tests in test/
 hottest --timeline                    # visualize how workers share the tests
 hottest --watch                       # hot-reload on every save
 hottest --live=workers                # hide the rolling timeline beside each file bar
+hottest --live=log                    # the plain log CI gets, in your terminal
 hottest --watch --name="checkout"     # only matching tests
 hottest test/widgets test/a_test.dart # specific paths
 hottest e2e                           # tests in another folder
@@ -321,7 +322,9 @@ In an interactive terminal, exited workers disappear from the table and count to
 
 A rolling timeline runs beside each file bar, `--live=workers` hides it. Each character represents 250 ms. Thin lines show finished tests, thick lines show a test in progress, and `×` marks a failure. When several tests finish in a cell, `┴` marks the one-second boundaries. **T/s** counts completions in the last four full cells. The **DONE** bar still tracks the file. The timeline fits 2–10 seconds depending on terminal width and falls back to the worker view below 55 columns. Add `--timeline` separately to save the HTML report.
 
-**CPU** shows active cores divided by available cores, so `16.4/32` means 16.4 cores in use out of 32. Memory is resident memory (RSS) in GB. The total includes the coordinator and all sampled workers, so shared pages can count more than once. **AGE** is the time spent on the current test. CI and redirected output keep the dot reporter.
+**CPU** shows active cores divided by available cores, so `16.4/32` means 16.4 cores in use out of 32. Memory is resident memory (RSS) in GB. The total includes the coordinator and all sampled workers, so shared pages can count more than once. **AGE** is the time spent on the current test.
+
+On CI (`CI` is set) and when the output is redirected, hottest prints a log instead, which `--live=log` also shows in a terminal. Each startup step gets a line with its time, compiling also with where the kernel came from. During the tests, a line each second counts the finished, failed and running tests when they changed. A failure prints with its errors as it happens, a scaling step with its reason, and a test running longer than 20 s gets a line, again every 10 s until it ends.
 
 Standard flags match `flutter test` and `dart test`: `--total-shards`, `--shard-index`, `--test-randomize-ordering-seed`, `--file-reporter=json:<path>`, `--file-reporter=junit:<path>`, `--coverage`, `--dart-define`, `--flutter-command="puro flutter"`, and more. Run `hottest --help` for the full list.
 

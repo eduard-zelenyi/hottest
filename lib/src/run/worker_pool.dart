@@ -769,6 +769,7 @@ class WorkerPool {
               Duration(milliseconds: result.ms),
               pool: _id,
               expected: expected(index),
+              errors: result.errors,
             );
             if (hung || worker.hasExited) {
               // The rest of the batch never ran in it.
@@ -835,7 +836,19 @@ class WorkerPool {
       if (scheduler.isDrained) {
         return;
       }
+      final (active, live) = (concurrency.active, concurrency.live);
       final extra = concurrency.apply(decision);
+      switch (decision) {
+        case (delta: 0, retireParked: true):
+          progress.scaled(live, active, 'memory runs low, the paused workers stop');
+        case (delta: > 0, retireParked: _):
+          progress.scaled(active, scheduler.workers, 'the CPU has room');
+        case (delta: < 0, retireParked: true):
+          progress.scaled(active, scheduler.workers, 'memory runs low');
+        case (delta: < 0, retireParked: false):
+          progress.scaled(active, scheduler.workers, 'the CPU is saturated');
+        default:
+      }
       for (var index = 0; index < extra; index++) {
         rampUp();
       }

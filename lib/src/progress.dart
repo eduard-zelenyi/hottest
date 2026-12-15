@@ -1,5 +1,5 @@
 /// How a run shows its progress: a live view of the running workers in an
-/// interactive terminal, one character per test elsewhere.
+/// interactive terminal, a log elsewhere.
 library;
 
 import 'dart:async';
@@ -23,7 +23,8 @@ abstract interface class Progress {
   /// [worker] does [what] with [file], which is no test.
   void busy(WorkerId worker, String file, String what);
 
-  /// [expected] is what earlier runs took, zero when unknown.
+  /// [expected] is what earlier runs took, zero when unknown. [errors] say
+  /// why a failed test failed.
   void finished(
     WorkerId worker,
     String file,
@@ -32,7 +33,11 @@ abstract interface class Progress {
     Duration took, {
     required PoolId pool,
     required Duration expected,
+    List<String> errors = const [],
   });
+
+  /// The tests run on [to] workers instead of [from], because of [why].
+  void scaled(int from, int to, String why);
 
   /// [worker] stopped without a result that counts, like a replay.
   void stopped(WorkerId worker);
@@ -49,20 +54,23 @@ abstract interface class Progress {
 }
 
 /// The live view when stdout is a terminal that understands ANSI escapes and
-/// no CI runs, the dots otherwise.
+/// no CI runs, the log otherwise.
 Progress createProgress({required int workers, bool timeline = false}) {
   if (!isInteractiveTerminal()) {
-    return DotProgress(stdout);
+    return LogProgress(stdout);
   }
   final progress = LiveProgress(stdout, workers: workers);
   if (timeline) progress.state.timeline = LiveTimeline();
   return progress;
 }
 
+/// `--live=log`: print the log of CI also in a terminal.
+bool printsLog = false;
+
 /// A human watches: stdout is a terminal that understands ANSI escapes,
-/// and no CI runs.
+/// no CI runs, and `--live=log` didn't ask for the log.
 bool isInteractiveTerminal() {
-  return stdout.hasTerminal && stdout.supportsAnsiEscapes && !Platform.environment.containsKey('CI');
+  return !printsLog && stdout.hasTerminal && stdout.supportsAnsiEscapes && !Platform.environment.containsKey('CI');
 }
 
 /// The result of a run in one line, colored for a terminal.
@@ -88,29 +96,46 @@ String summaryLine({
 /// A test name in quotes, to tell it from the text around it.
 String quoteTestName(String name) => '"$name"';
 
-/// One character per test: `.` passed, `F` failed, `s` skipped.
+/// A log for CI and pipes, where nothing redraws in place.
 ///
-/// A test that runs longer than [slowAfter] gets a line, and another one
-/// each [slowAfter] after that, so a CI log that ends in a timeout names the
-/// test that hangs.
-class DotProgress implements Progress {
-  DotProgress(this._out, {this.now = DateTime.now, this.slowAfter = const Duration(seconds: 30)})
-    : _waiting = StatusLine(_out, live: false);
+/// Each second a line with how many tests finished, failed and run, when
+/// that changed. Failures with their errors as they happen, and when the
+/// workers scale. A test that runs longer than [slowAfter] gets a line, and
+/// another each [slowEvery], so a log that ends in a timeout names the test
+/// that hangs.
+class LogProgress implements Progress {
+  LogProgress(
+    this._out, {
+    this.now = DateTime.now,
+    this.slowAfter = const Duration(seconds: 20),
+    this.slowEvery = const Duration(seconds: 10),
+  }) : _waiting = StatusLine(_out, live: false) {
+    _start = now();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) => tick());
+  }
 
   final IOSink _out;
 
   /// The clock, which a test replaces.
   final DateTime Function() now;
   final Duration slowAfter;
-  bool _wroteDots = false;
+  final Duration slowEvery;
+  late final DateTime _start;
+  late final Timer _timer;
+  final StatusLine _waiting;
+
+  int _total = 0;
+  int _done = 0;
+  int _failed = 0;
+
+  /// The counts of the last line, to print only what changed.
+  String? _lastCounts;
 
   /// The test each worker runs.
   final Map<WorkerId, _SlowTest> _running = {};
-  Timer? _timer;
-  final StatusLine _waiting;
 
   @override
-  void queued(PoolId pool, int count, Duration expected, int workers) {}
+  void queued(PoolId pool, int count, Duration expected, int workers) => _total += count;
 
   @override
   void started(WorkerId worker, String file, String name) => busy(worker, file, quoteTestName(name));
@@ -118,17 +143,36 @@ class DotProgress implements Progress {
   @override
   void busy(WorkerId worker, String file, String what) {
     _running[worker] = _SlowTest(RunningTest(file: file, name: what, since: now()));
-    _timer ??= Timer.periodic(const Duration(seconds: 1), (_) => reportSlow());
   }
 
-  /// Prints the tests that run longer than [slowAfter], once per
-  /// [slowAfter].
+  /// The line of the second and the tests that run long.
+  void tick() {
+    reportCounts();
+    reportSlow();
+  }
+
+  /// How many tests finished, failed and run, unless that is what the last
+  /// line said.
+  void reportCounts() {
+    if (_total == 0 && _running.isEmpty) {
+      return;
+    }
+    final counts = '$_done/$_total done, $_failed failed, ${_running.length} running';
+    if (counts == _lastCounts) {
+      return;
+    }
+    _lastCounts = counts;
+    message('$counts  (${formatDuration(now().difference(_start))})');
+  }
+
+  /// Prints the tests that run longer than [slowAfter], again each
+  /// [slowEvery].
   void reportSlow() {
     final at = now();
     for (final MapEntry(key: worker, value: slow) in _running.entries.toList()) {
       final test = slow.test;
       final took = at.difference(test.since);
-      if (took < slowAfter * (slow.lines + 1)) {
+      if (took < slowAfter + slowEvery * slow.lines) {
         continue;
       }
       _running[worker] = _SlowTest(test, lines: slow.lines + 1);
@@ -145,15 +189,21 @@ class DotProgress implements Progress {
     Duration took, {
     required PoolId pool,
     required Duration expected,
+    List<String> errors = const [],
   }) {
     _running.remove(worker);
-    _wroteDots = true;
-    _out.write(switch (outcome) {
-      TestOutcome.passed => '.',
-      TestOutcome.failed || TestOutcome.flaky => 'F',
-      TestOutcome.skipped => 's',
-    });
+    _done++;
+    if (outcome == TestOutcome.failed || outcome == TestOutcome.flaky) {
+      _failed++;
+      message('✗ $file ${quoteTestName(name)} (${formatDuration(took)})');
+      for (final error in errors) {
+        message(error.trimRight().split('\n').map((line) => line.isEmpty ? '' : '  $line').join('\n'));
+      }
+    }
   }
+
+  @override
+  void scaled(int from, int to, String why) => message('workers $from → $to, $why');
 
   @override
   void stopped(WorkerId worker) => _running.remove(worker);
@@ -171,30 +221,22 @@ class DotProgress implements Progress {
   }
 
   @override
-  void message(String line) {
-    if (_wroteDots) {
-      _out.writeln();
-      _wroteDots = false;
-    }
-    _out.writeln(line);
-  }
+  void message(String line) => _out.writeln(line);
 
   @override
   void done() {
-    _timer?.cancel();
+    _timer.cancel();
     _waiting.clear();
-    if (_wroteDots) {
-      _out.writeln();
-    }
+    reportCounts();
   }
 }
 
 /// What hottest does before the first test runs, like compiling.
 ///
 /// In an interactive terminal a spinner line that redraws in place, with
-/// the time the step takes so far. Elsewhere a step gets a line of its own
-/// once it takes [quietFor], so a fast run stays quiet and a log that ends
-/// in a timeout says what hottest waited for.
+/// the time the step takes so far. Elsewhere a step gets a line with what it
+/// took once it ends, and one more once it takes [quietFor], so a log that
+/// ends in a timeout says what hottest waited for.
 class StatusLine {
   StatusLine(this._out, {bool? live, this.quietFor = const Duration(seconds: 2)})
     : _live = live ?? isInteractiveTerminal();
@@ -210,6 +252,7 @@ class StatusLine {
 
   /// Shows [what] until the next step or [clear].
   void show(String what) {
+    _ended();
     _active = this;
     _what = what;
     _took
@@ -220,8 +263,32 @@ class StatusLine {
     tick();
   }
 
+  /// What the current step does, now that it is known better, as where a
+  /// compile gets its kernel from.
+  void describe(String what) {
+    if (_what != null) {
+      _what = what;
+    }
+  }
+
+  /// A line in a log only, the live line shows the steps.
+  void note(String line) {
+    if (!_live) {
+      _out.writeln(line);
+    }
+  }
+
+  /// In a log, what the step took.
+  void _ended() {
+    final what = _what;
+    if (!_live && what != null) {
+      _out.writeln('$what: ${formatDuration(_took.elapsed)}');
+    }
+  }
+
   /// Removes the line, before other output or the first test.
   void clear() {
+    _ended();
     if (identical(_active, this)) {
       _active = null;
     }
@@ -316,6 +383,7 @@ class LiveProgress implements Progress {
     Duration took, {
     required PoolId pool,
     required Duration expected,
+    List<String> errors = const [],
   }) {
     stopped(worker);
     state.fileDone[file] = (state.fileDone[file] ?? 0) + 1;
@@ -325,6 +393,10 @@ class LiveProgress implements Progress {
       message('$_red✗$_reset $_dim$file$_reset ${quoteTestName(name)} $_dim(${formatDuration(took)})$_reset');
     }
   }
+
+  /// The worker rows show it.
+  @override
+  void scaled(int from, int to, String why) {}
 
   @override
   void stopped(WorkerId worker) {
@@ -483,7 +555,7 @@ class RunningTest {
   final bool recheck;
 }
 
-/// A test [DotProgress] names while it runs too long.
+/// A test [LogProgress] names while it runs too long.
 class _SlowTest {
   const _SlowTest(this.test, {this.lines = 0});
 
