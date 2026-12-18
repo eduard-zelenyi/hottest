@@ -116,18 +116,55 @@ system_usec 23456789
     expect(windowsProcessStat(child.pid), isNull);
   }, testOn: 'windows');
 
-  test('macOS startup does not budget for compressing other apps', () {
-    // At startup there are no workers to subtract from the 1,449,926
-    // anonymous pages in this panic snapshot.
+  test('macOS available memory counts inactive pages under normal pressure and respects pressure levels', () {
+    // Panic snapshot under warn/critical pressure: inactive anonymous pages
+    // are not counted so startup stays at 1 worker.
     const pageSize = 16384;
-    final left = macAvailableMemoryBytes(pageSize: pageSize, free: 914, purgeable: 0, fileBacked: 37);
-    expect(left, 951 * pageSize);
-    expect(affordableWorkers(13, totalMemoryBytes: 64 << 30, availableBytes: left), 1);
-    expect(macAvailableMemoryBytes(pageSize: 1, free: 10, purgeable: 5, fileBacked: 20), 35);
+    final panicStrict = macAvailableMemoryBytes(
+      pageSize: pageSize,
+      free: 914,
+      purgeable: 0,
+      fileBacked: 37,
+      inactive: 500000,
+      pressure: MemoryPressure.warn,
+    );
+    expect(panicStrict, 951 * pageSize);
+    expect(affordableWorkers(13, totalMemoryBytes: 64 << 30, availableBytes: panicStrict), 1);
+
+    // Critical pressure reports zero available headroom immediately.
+    expect(
+      macAvailableMemoryBytes(
+        pageSize: pageSize,
+        free: 50000,
+        purgeable: 10000,
+        fileBacked: 500000,
+        inactive: 500000,
+        pressure: MemoryPressure.critical,
+      ),
+      0,
+    );
+
+    // Normal pressure takes max(free - spec + purgeable + fileBacked, free + inactive)
+    // so inactive pages are counted without double-counting inactive file-backed pages.
+    expect(
+      macAvailableMemoryBytes(pageSize: 1, free: 10, speculative: 2, purgeable: 5, fileBacked: 20, inactive: 100),
+      110,
+    );
+    expect(
+      macAvailableMemoryBytes(pageSize: 1, free: 10, speculative: 2, purgeable: 5, fileBacked: 80, inactive: 30),
+      93,
+    );
+
+    expect(macMemoryPressureFromLevel(null), isNull);
+    expect(macMemoryPressureFromLevel(0), isNull);
+    expect(macMemoryPressureFromLevel(1), MemoryPressure.normal);
+    expect(macMemoryPressureFromLevel(2), MemoryPressure.warn);
+    expect(macMemoryPressureFromLevel(4), MemoryPressure.critical);
   });
 
   test('macOS can measure a live process between batches', () {
     expect(macFootprintBytes(pid), greaterThan(0));
+    expect(currentMemoryPressure(), isNotNull);
     expect(unusedMemoryBytes(), inInclusiveRange(0, availableMemoryBytes()!));
   }, testOn: 'mac-os');
 

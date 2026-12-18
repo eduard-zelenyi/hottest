@@ -111,7 +111,7 @@ class WorkerPool {
   /// take a while, like Flutter's own that asks Skia Gold. Returns the names
   /// of the tests.
   Future<List<String>> start() async {
-    final affordable = _sdk.isFlutter
+    final affordable = _sdk.isFlutter && _options.memoryGuard
         ? affordableWorkers(
             _options.workers,
             totalMemoryBytes: availableMemoryBytes(),
@@ -507,19 +507,23 @@ class WorkerPool {
           (Platform.isMacOS && pid != null ? macFootprintBytes(pid) : null) ??
           (Platform.isWindows && pid != null ? windowsProcessStat(pid)?.rssBytes : null) ??
           sample?.workers[worker.id.value]?.rssBytes;
-      if (worker.baselineBytes == null && bytes != null && bytes <= minBytesBeforeRecycle) {
+      if (worker.baselineBytes == null &&
+          bytes != null &&
+          (worker.enginesSpawned == 1 || bytes <= minBytesBeforeRecycle)) {
         worker.baselineBytes = bytes;
       }
       return concurrency.shouldRecycleFlutterWorker(
         engines: worker.enginesSpawned,
         totalMemoryBytes: totalMemoryBytes,
-        workerBytes: bytes,
+        workerBytes: _options.memoryGuard ? bytes : null,
         baselineBytes: worker.baselineBytes,
-        budgetBytes: workerMemoryBudget(
-          totalMemoryBytes: totalMemoryBytes,
-          workerBytes: sample?.rssBytes ?? bytes ?? 0,
-          availableBytes: sample?.availableMemoryBytes ?? unusedMemoryBytes(),
-        ),
+        budgetBytes: _options.memoryGuard
+            ? workerMemoryBudget(
+                totalMemoryBytes: totalMemoryBytes,
+                workerBytes: sample?.rssBytes ?? bytes ?? 0,
+                availableBytes: sample?.availableMemoryBytes ?? unusedMemoryBytes(),
+              )
+            : null,
         workerCount: sample?.workers.length,
       );
     }
@@ -833,8 +837,16 @@ class WorkerPool {
     while (concurrency.live < busy && !scheduler.isDrained && !filesClaimed()) {
       rampUp();
     }
+    int? medianWorkerBaseline() {
+      final baselines = [
+        for (final worker in _workers)
+          if (worker.baselineBytes case final bytes?) bytes,
+      ]..sort();
+      return baselines.isEmpty ? null : baselines[baselines.length ~/ 2];
+    }
+
     var decisions = scaleDecisions;
-    if (decisions == null && resourceMonitor != null && (!keepsWorkers || _sdk.isFlutter)) {
+    if (decisions == null && resourceMonitor != null && (!keepsWorkers || (_sdk.isFlutter && _options.memoryGuard))) {
       final scaler = AdaptiveWorkerScaler(
         processors: resourceMonitor.cpuCapacity,
         baseWorkers: _options.workers,
@@ -842,6 +854,7 @@ class WorkerPool {
         maxWorkers: _options.autoScaleWorkers ? null : _options.workers,
         totalMemoryBytes: availableMemoryBytes(),
         isFlutter: _sdk.isFlutter,
+        memoryGuard: _options.memoryGuard,
       );
       final runClock = Stopwatch()..start();
       decisions = Stream.periodic(
@@ -856,6 +869,7 @@ class WorkerPool {
           claimableWork: scheduler.claimableWork,
           samples: resourceMonitor.samples,
           sampleClockMs: resourceMonitor.clock.elapsedMilliseconds,
+          workerBaselineBytes: medianWorkerBaseline(),
         ),
       );
     }

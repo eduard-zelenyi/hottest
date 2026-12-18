@@ -41,6 +41,8 @@ Run
                                 Default starts at 3 per 4 cores and adapts.
                                 Watch mode defaults to 4.
                                 Also --concurrency, like flutter test.
+  --no-memory-guard             Ignore RAM limits for worker count (or set
+                                HOTTEST_MEMORY_GUARD=off).
   --isolation=<file|test>       file: a file's tests one after another in a fresh
                                 isolate or engine, like flutter test (default).
                                 test: every test in a fresh isolate or engine of

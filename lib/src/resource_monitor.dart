@@ -6,6 +6,9 @@ import 'dart:math';
 import 'package:hottest/src/processors.dart';
 import 'package:hottest/src/windows_resources.dart';
 
+/// System memory pressure level reported by the OS.
+enum MemoryPressure { normal, warn, critical }
+
 /// One point-in-time CPU and RAM sample across the coordinator, all live
 /// worker processes, and (when available) total system CPU.
 class ResourceSample {
@@ -19,6 +22,7 @@ class ResourceSample {
     this.systemCpuCores,
     this.systemMemoryBytes,
     this.availableMemoryBytes,
+    this.memoryPressure,
   });
 
   /// Milliseconds since the test run started.
@@ -50,6 +54,9 @@ class ResourceSample {
 
   /// Memory the machine can still hand out without swapping.
   final int? availableMemoryBytes;
+
+  /// OS memory pressure level, when reported (macOS `kern.memorystatus_vm_pressure_level`).
+  final MemoryPressure? memoryPressure;
 
   Map<String, Object?> toJson() => {
     'tMs': tMs,
@@ -205,6 +212,7 @@ class ResourceMonitor {
     // (Linux `ps time` has 1-second resolution and oscillates per 500ms sample;
     // AdaptiveWorkerScaler compares window averages instead).
     final systemCpu = clampSystemCpu(rawSystemCpu);
+    final pressure = currentMemoryPressure();
     if (!keepHistory) samples.clear();
     samples.add(
       ResourceSample(
@@ -216,7 +224,8 @@ class ResourceMonitor {
         workers: perWorker,
         systemCpuCores: systemCpu,
         systemMemoryBytes: systemMemory,
-        availableMemoryBytes: unusedMemoryBytes(),
+        availableMemoryBytes: unusedMemoryBytes(pressure: pressure),
+        memoryPressure: pressure,
       ),
     );
   }
@@ -475,6 +484,56 @@ final _procPidRusage = DynamicLibrary.process()
     .lookupFunction<Int32 Function(Int32, Int32, Pointer<Void>), int Function(int, int, Pointer<Void>)>(
       'proc_pid_rusage',
     );
+final _macSysctlByName = DynamicLibrary.process()
+    .lookupFunction<
+      Int32 Function(Pointer<Uint8>, Pointer<Void>, Pointer<IntPtr>, Pointer<Void>, IntPtr),
+      int Function(Pointer<Uint8>, Pointer<Void>, Pointer<IntPtr>, Pointer<Void>, int)
+    >('sysctlbyname');
+
+/// Maps macOS `kern.memorystatus_vm_pressure_level` (1=normal, 2=warn, 4=critical)
+/// to [MemoryPressure].
+MemoryPressure? macMemoryPressureFromLevel(int? level) {
+  if (level == null || level <= 0) {
+    return null;
+  }
+  if (level >= 4) {
+    return MemoryPressure.critical;
+  }
+  if (level >= 2) {
+    return MemoryPressure.warn;
+  }
+  return MemoryPressure.normal;
+}
+
+int? _macSysctlInt32(String name) {
+  final nameBuf = _macMalloc(name.length + 1).cast<Uint8>();
+  final valueBuf = _macMalloc(4).cast<Int32>();
+  final lenBuf = _macMalloc(sizeOf<IntPtr>()).cast<IntPtr>();
+  if (nameBuf == nullptr || valueBuf == nullptr || lenBuf == nullptr) {
+    if (nameBuf != nullptr) _macFree(nameBuf.cast());
+    if (valueBuf != nullptr) _macFree(valueBuf.cast());
+    if (lenBuf != nullptr) _macFree(lenBuf.cast());
+    return null;
+  }
+  try {
+    for (var i = 0; i < name.length; i++) {
+      nameBuf[i] = name.codeUnitAt(i);
+    }
+    nameBuf[name.length] = 0;
+    lenBuf.value = 4;
+    return _macSysctlByName(nameBuf, valueBuf.cast(), lenBuf, nullptr, 0) == 0 ? valueBuf.value : null;
+  } on Object {
+    return null;
+  } finally {
+    _macFree(nameBuf.cast());
+    _macFree(valueBuf.cast());
+    _macFree(lenBuf.cast());
+  }
+}
+
+/// Current OS memory pressure level, or null on platforms without one.
+MemoryPressure? currentMemoryPressure() =>
+    Platform.isMacOS ? macMemoryPressureFromLevel(_macSysctlInt32('kern.memorystatus_vm_pressure_level')) : null;
 
 /// `ri_phys_footprint` of [processId], the memory Activity Monitor shows. RSS
 /// leaves out compressed pages, so under pressure it shrinks while the process
@@ -493,21 +552,25 @@ int? macFootprintBytes(int processId) {
 }
 
 /// Memory the machine, or the container hottest runs in, can still hand out.
-int? unusedMemoryBytes() {
+int? unusedMemoryBytes({MemoryPressure? pressure}) {
   final total = availableMemoryBytes();
   if (total == null) {
     return null;
   }
   if (Platform.isMacOS) {
+    final macPressure = pressure ?? currentMemoryPressure() ?? MemoryPressure.normal;
     // HOST_VM_INFO64, the start of vm_statistics64_data_t.
     return _macStatistics(
       4,
       38,
       (info) => macAvailableMemoryBytes(
         pageSize: _macPageSize,
-        free: info[0] - info[23],
+        free: info[0],
+        speculative: info[23],
+        inactive: info[2],
         purgeable: info[22],
         fileBacked: info[34],
+        pressure: macPressure,
       ),
       statistics: _hostStatistics64,
     );
@@ -519,14 +582,35 @@ int? unusedMemoryBytes() {
   return used == null ? null : total - used;
 }
 
-/// Estimate reclaimable RAM without assuming that any anonymous pages can
-/// be compressed. This must also hold before the first worker starts.
+/// Estimate reclaimable RAM on macOS without double-counting inactive
+/// file-backed pages, gated on the kernel's memory pressure level.
+///
+/// In Mach `vm_statistics64`, `active + inactive + speculative` equals
+/// `external (fileBacked) + internal (anonymous)`, so `inactive` overlaps
+/// `fileBacked` (and `purgeable` can overlap `inactive`). Taking the larger of
+/// `free - speculative + purgeable + fileBacked` and `free + inactive` avoids
+/// double-counting while still counting cold inactive pages under normal
+/// pressure and excluding active apps, wired, and compressed pages.
 int macAvailableMemoryBytes({
   required int pageSize,
   required int free,
   required int purgeable,
   required int fileBacked,
-}) => (free + purgeable + fileBacked) * pageSize;
+  int speculative = 0,
+  int inactive = 0,
+  MemoryPressure pressure = MemoryPressure.normal,
+}) {
+  if (pressure == MemoryPressure.critical) {
+    return 0;
+  }
+  final freeWithoutSpeculative = max<int>(0, free - speculative);
+  final strict = freeWithoutSpeculative + purgeable + fileBacked;
+  if (pressure == MemoryPressure.warn) {
+    return strict * pageSize;
+  }
+  final nonActive = max<int>(0, free) + max<int>(0, inactive);
+  return max<int>(strict, nonActive) * pageSize;
+}
 
 /// A parent with a higher limit can have less room because of siblings.
 int? linuxMemoryHeadroom(Iterable<String> directories, String? Function(String) read) {

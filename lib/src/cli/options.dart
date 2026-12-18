@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:io';
 import 'dart:math';
 import 'package:hottest/src/arguments.dart';
 import 'package:hottest/src/processors.dart';
@@ -40,6 +41,7 @@ const flagOptions = {
   'coverage',
   'timeline',
   'isolate-fonts',
+  'memory-guard',
   'help',
   'version',
 };
@@ -75,6 +77,7 @@ class Options {
   Options({
     required this.workers,
     this.autoScaleWorkers = false,
+    this.memoryGuard = true,
     this.dartDefines = const [],
     required this.dartFlags,
     required this.name,
@@ -102,7 +105,7 @@ class Options {
     this.version = false,
   });
 
-  factory Options.parse(List<String> arguments) {
+  factory Options.parse(List<String> arguments, {Map<String, String>? environment}) {
     final Arguments args;
     try {
       args = parseArguments(arguments, argumentSpec);
@@ -110,6 +113,11 @@ class Options {
       throw UsageException(e.message);
     }
     String? value(String name) => args[name];
+
+    final env = environment ?? Platform.environment;
+    final envMemoryGuard = env['HOTTEST_MEMORY_GUARD']?.trim().toLowerCase();
+    final defaultMemoryGuard = envMemoryGuard != '0' && envMemoryGuard != 'off' && envMemoryGuard != 'false';
+    final memoryGuard = args.flag('memory-guard', orElse: defaultMemoryGuard);
 
     final watch = args.flag('watch');
     final defaultWorkers = watch ? 4 : initialWorkerCount(availableProcessors());
@@ -142,6 +150,7 @@ class Options {
     return Options(
       workers: explicitWorkers ?? defaultWorkers,
       autoScaleWorkers: explicitWorkers == null && !watch,
+      memoryGuard: memoryGuard,
       dartDefines: args.all('dart-define'),
       dartFlags: value('dart-flags'),
       name: value('name'),
@@ -194,6 +203,10 @@ class Options {
   /// stays far below available cores (disabled when `--workers` or `--watch`
   /// is passed).
   final bool autoScaleWorkers;
+
+  /// Whether memory limits cap worker startup/scale-up and trigger emergency
+  /// retirement (`--no-memory-guard` or `HOTTEST_MEMORY_GUARD=off` disables it).
+  final bool memoryGuard;
 
   /// Internal: the pid of the run to fill the package kernels after.
   final int? fillPackageKernelsAfter;
