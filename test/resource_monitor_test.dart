@@ -252,5 +252,10 @@ system_usec 23456789
     final encoded = jsonDecode(jsonEncode(json)) as Map<String, Object?>;
     expect((encoded['meta']! as Map)['processors'], 8);
     expect(encoded['tests']! as List, hasLength(1));
+    final firstSample = (encoded['samples']! as List).first as Map;
+    expect(firstSample['availableMemoryBytes'], greaterThan(0));
+    if (Platform.isMacOS) {
+      expect(firstSample['memoryPressure'], isA<String>());
+    }
   });
 }

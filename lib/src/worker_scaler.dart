@@ -218,7 +218,7 @@ class AdaptiveWorkerScaler {
 
     // Enforce the RAM budget for any workers that would actually need spawning
     // (already-live parked workers can be unparked with zero additional RAM).
-    if (memoryGuard && (pressure == MemoryPressure.warn || pressure == MemoryPressure.critical)) {
+    if (memoryGuard && pressure == MemoryPressure.critical) {
       return _hold;
     }
     if (budget != null) {
@@ -236,7 +236,16 @@ class AdaptiveWorkerScaler {
         final projectedPerWorker = (max(typicalPerWorker, _minPerWorkerBytes) * 1.15).round();
         final fits = headroom ~/ max(1, projectedPerWorker);
         if (!isFlutter) {
-          maxNewSpawns = fits;
+          maxNewSpawns = pressure == MemoryPressure.warn ? min(fits, 1) : fits;
+        } else if (pressure == MemoryPressure.warn) {
+          // Under macOS `warn`, `availableMemoryBytes` is already the strict
+          // zero-compression estimate. Allow at most one measured worker per
+          // cooldown when strict headroom clearly fits so sticky yellow
+          // pressure doesn't freeze a light suite at 2 workers.
+          maxNewSpawns = min(
+            1,
+            _measuredFlutterSpawns(recent, liveWorkerCount, budget, workerBaselineBytes: workerBaselineBytes),
+          );
         } else {
           final conservative = max(0, budget ~/ initialWorkerReservation - liveWorkerCount);
           maxNewSpawns = conservative > 0
@@ -297,7 +306,7 @@ class AdaptiveWorkerScaler {
     // Leave room for live processes to reach the recycling threshold.
     var peakTotal = live * measuredWorkerFloor;
     for (final sample in recent) {
-      if (sample.memoryPressure == MemoryPressure.warn || sample.memoryPressure == MemoryPressure.critical) {
+      if (sample.memoryPressure == MemoryPressure.critical) {
         return 0;
       }
       final available = sample.availableMemoryBytes;

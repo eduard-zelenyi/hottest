@@ -834,8 +834,8 @@ MemFree:        16000000 kB
       (delta: 0, retireParked: false),
     );
 
-    // Warn pressure blocks scale-up even when availableMemoryBytes looks high,
-    // and does not retire active workers while within the strict byte budget.
+    // Under warn pressure, scale-up is capped to at most +1 measured worker
+    // when strict headroom clearly fits, and stays 0 when strict headroom is tight.
     expect(
       scaler.decide(
         elapsedMs: 10000,
@@ -854,6 +854,26 @@ MemFree:        16000000 kB
             ),
         ],
       ),
+      (delta: 1, retireParked: false),
+    );
+    expect(
+      scaler.decide(
+        elapsedMs: 15000,
+        activeWorkers: 5,
+        liveWorkerCount: 5,
+        remainingWorkMs: 600000,
+        samples: [
+          for (final t in [14000, 14500, 15000])
+            _sample(
+              tMs: t,
+              cpuCores: 2.0,
+              rssBytes: 7 * gb,
+              workerCount: 5,
+              availableMemoryBytes: (2.5 * gb).round(),
+              memoryPressure: MemoryPressure.warn,
+            ),
+        ],
+      ),
       (delta: 0, retireParked: false),
     );
 
@@ -861,13 +881,13 @@ MemFree:        16000000 kB
     // workers once over the strict byte budget (available < 2 GiB reserve).
     expect(
       scaler.decide(
-        elapsedMs: 11000,
+        elapsedMs: 16000,
         activeWorkers: 4,
         liveWorkerCount: 6,
         remainingWorkMs: 600000,
         samples: [
           _sample(
-            tMs: 11000,
+            tMs: 16000,
             cpuCores: 2.0,
             rssBytes: 6 * gb,
             workerCount: 6,
@@ -879,13 +899,13 @@ MemFree:        16000000 kB
       (delta: 0, retireParked: true),
     );
     final warnOverBudget = scaler.decide(
-      elapsedMs: 13000,
+      elapsedMs: 18500,
       activeWorkers: 4,
       liveWorkerCount: 4,
       remainingWorkMs: 600000,
       samples: [
         _sample(
-          tMs: 13000,
+          tMs: 18500,
           cpuCores: 2.0,
           rssBytes: 6 * gb,
           workerCount: 4,
@@ -899,13 +919,13 @@ MemFree:        16000000 kB
 
     // Critical pressure retires active workers immediately.
     final critical = scaler.decide(
-      elapsedMs: 16000,
+      elapsedMs: 21000,
       activeWorkers: 4,
       liveWorkerCount: 4,
       remainingWorkMs: 600000,
       samples: [
         _sample(
-          tMs: 16000,
+          tMs: 21000,
           cpuCores: 2.0,
           rssBytes: 6 * gb,
           workerCount: 4,

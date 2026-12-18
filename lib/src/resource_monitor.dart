@@ -65,6 +65,8 @@ class ResourceSample {
     'coordinatorCpuCores': _round2(coordinatorCpuCores),
     'coordinatorRssBytes': coordinatorRssBytes,
     if (systemCpuCores != null) 'systemCpuCores': _round2(systemCpuCores!),
+    if (availableMemoryBytes != null) 'availableMemoryBytes': availableMemoryBytes,
+    if (memoryPressure != null) 'memoryPressure': memoryPressure!.name,
     'workers': {
       for (final MapEntry(:key, :value) in workers.entries)
         '$key': {'cpuCores': _round2(value.cpuCores), 'rssBytes': value.rssBytes},
