@@ -202,6 +202,167 @@ system_usec 23456789
     expect(linuxUsedMemoryBytes('MemTotal: 8 kB\nMemAvailable: 10 kB'), isNull);
   });
 
+  test('ResourceSample.toJson serializes all optional telemetry when present and omits nulls', () {
+    const full = ResourceSample(
+      tMs: 1250,
+      cpuCores: 3.456,
+      rssBytes: 512 * 1024 * 1024,
+      coordinatorCpuCores: 0.124,
+      coordinatorRssBytes: 64 * 1024 * 1024,
+      workers: {0: (cpuCores: 1.729, rssBytes: 256 * 1024 * 1024), 1: (cpuCores: 1.724, rssBytes: 256 * 1024 * 1024)},
+      systemCpuCores: 6.789,
+      systemMemoryBytes: 24 << 30,
+      availableMemoryBytes: 8 << 30,
+      memoryPressure: MemoryPressure.warn,
+    );
+    expect(full.toJson(), {
+      'tMs': 1250,
+      'cpuCores': 3.46,
+      'rssBytes': 512 * 1024 * 1024,
+      'coordinatorCpuCores': 0.12,
+      'coordinatorRssBytes': 64 * 1024 * 1024,
+      'systemCpuCores': 6.79,
+      'systemMemoryBytes': 24 << 30,
+      'availableMemoryBytes': 8 << 30,
+      'memoryPressure': 'warn',
+      'workers': {
+        '0': {'cpuCores': 1.73, 'rssBytes': 256 * 1024 * 1024},
+        '1': {'cpuCores': 1.72, 'rssBytes': 256 * 1024 * 1024},
+      },
+    });
+
+    for (final level in MemoryPressure.values) {
+      final sample = ResourceSample(
+        tMs: 100,
+        cpuCores: 0,
+        rssBytes: 0,
+        coordinatorCpuCores: 0,
+        coordinatorRssBytes: 0,
+        workers: const {},
+        memoryPressure: level,
+      );
+      expect(sample.toJson()['memoryPressure'], level.name);
+    }
+
+    const minimal = ResourceSample(
+      tMs: 500,
+      cpuCores: 1.0,
+      rssBytes: 1024,
+      coordinatorCpuCores: 0.05,
+      coordinatorRssBytes: 512,
+      workers: {},
+    );
+    final minimalJson = minimal.toJson();
+    expect(minimalJson, {
+      'tMs': 500,
+      'cpuCores': 1.0,
+      'rssBytes': 1024,
+      'coordinatorCpuCores': 0.05,
+      'coordinatorRssBytes': 512,
+      'workers': <String, Object?>{},
+    });
+    expect(minimalJson.containsKey('systemCpuCores'), isFalse);
+    expect(minimalJson.containsKey('systemMemoryBytes'), isFalse);
+    expect(minimalJson.containsKey('availableMemoryBytes'), isFalse);
+    expect(minimalJson.containsKey('memoryPressure'), isFalse);
+  });
+
+  test('ResourceMonitor.toJson summarizes optional telemetry when present and omits when absent', () {
+    final populated = ResourceMonitor(clock: Stopwatch(), liveWorkers: () => const [], processors: 8);
+    populated.samples.addAll(const [
+      ResourceSample(
+        tMs: 250,
+        cpuCores: 2.0,
+        rssBytes: 200 << 20,
+        coordinatorCpuCores: 0.1,
+        coordinatorRssBytes: 50 << 20,
+        workers: {0: (cpuCores: 2.0, rssBytes: 200 << 20)},
+        systemCpuCores: 4.126,
+        systemMemoryBytes: 20 << 30,
+        availableMemoryBytes: 12 << 30,
+        memoryPressure: MemoryPressure.normal,
+      ),
+      ResourceSample(
+        tMs: 500,
+        cpuCores: 4.0,
+        rssBytes: 400 << 20,
+        coordinatorCpuCores: 0.2,
+        coordinatorRssBytes: 60 << 20,
+        workers: {0: (cpuCores: 2.0, rssBytes: 200 << 20), 1: (cpuCores: 2.0, rssBytes: 200 << 20)},
+        systemCpuCores: 7.454,
+        systemMemoryBytes: 26 << 30,
+        availableMemoryBytes: 5 << 30,
+        memoryPressure: MemoryPressure.warn,
+      ),
+      ResourceSample(
+        tMs: 750,
+        cpuCores: 3.0,
+        rssBytes: 300 << 20,
+        coordinatorCpuCores: 0.1,
+        coordinatorRssBytes: 55 << 20,
+        workers: {0: (cpuCores: 3.0, rssBytes: 300 << 20)},
+        systemCpuCores: 5.0,
+        systemMemoryBytes: 23 << 30,
+        availableMemoryBytes: 7 << 30,
+        memoryPressure: MemoryPressure.warn,
+      ),
+    ]);
+
+    final populatedJson = populated.toJson(
+      processors: 8,
+      workers: 2,
+      totalMs: 1000,
+      testsMs: 800,
+      tests: const [],
+      totalMemoryBytes: 32 << 30,
+    );
+    expect(populatedJson['meta'], {
+      'processors': 8,
+      'workers': 2,
+      'totalMs': 1000,
+      'testsMs': 800,
+      'totalMemoryBytes': 32 << 30,
+      'avgCpuCores': 3.0,
+      'peakCpuCores': 4.0,
+      'peakSystemCpuCores': 7.45,
+      'avgRssBytes': 300 << 20,
+      'peakRssBytes': 400 << 20,
+      'peakSystemMemoryBytes': 26 << 30,
+      'minAvailableMemoryBytes': 5 << 30,
+      'memoryPressureCounts': {'normal': 1, 'warn': 2},
+    });
+
+    final sparse = ResourceMonitor(clock: Stopwatch(), liveWorkers: () => const [], processors: 8);
+    sparse.samples.add(
+      const ResourceSample(
+        tMs: 250,
+        cpuCores: 1.5,
+        rssBytes: 100 << 20,
+        coordinatorCpuCores: 0.05,
+        coordinatorRssBytes: 40 << 20,
+        workers: {},
+      ),
+    );
+    final sparseMeta =
+        sparse.toJson(processors: 8, workers: 1, totalMs: 500, testsMs: 400, tests: const [])['meta']!
+            as Map<String, Object?>;
+    expect(sparseMeta, {
+      'processors': 8,
+      'workers': 1,
+      'totalMs': 500,
+      'testsMs': 400,
+      'avgCpuCores': 1.5,
+      'peakCpuCores': 1.5,
+      'avgRssBytes': 100 << 20,
+      'peakRssBytes': 100 << 20,
+    });
+    expect(sparseMeta.containsKey('totalMemoryBytes'), isFalse);
+    expect(sparseMeta.containsKey('peakSystemCpuCores'), isFalse);
+    expect(sparseMeta.containsKey('peakSystemMemoryBytes'), isFalse);
+    expect(sparseMeta.containsKey('minAvailableMemoryBytes'), isFalse);
+    expect(sparseMeta.containsKey('memoryPressureCounts'), isFalse);
+  });
+
   test('ResourceMonitor samples live processes, system CPU, and serializes summary JSON', () async {
     final clock = Stopwatch()..start();
     final monitor = ResourceMonitor(
@@ -236,6 +397,7 @@ system_usec 23456789
       workers: 4,
       totalMs: clock.elapsedMilliseconds,
       testsMs: 100,
+      totalMemoryBytes: availableMemoryBytes(),
       tests: const [
         TestTimelineEntry(
           name: 'test/a_test.dart passes',
@@ -250,12 +412,19 @@ system_usec 23456789
       ],
     );
     final encoded = jsonDecode(jsonEncode(json)) as Map<String, Object?>;
-    expect((encoded['meta']! as Map)['processors'], 8);
+    final meta = encoded['meta']! as Map;
+    expect(meta['processors'], 8);
+    expect(meta['totalMemoryBytes'], availableMemoryBytes());
+    expect(meta['peakSystemCpuCores'], isA<num>());
+    expect(meta['peakSystemMemoryBytes'], greaterThan(0));
+    expect(meta['minAvailableMemoryBytes'], greaterThan(0));
     expect(encoded['tests']! as List, hasLength(1));
     final firstSample = (encoded['samples']! as List).first as Map;
+    expect(firstSample['systemMemoryBytes'], greaterThan(0));
     expect(firstSample['availableMemoryBytes'], greaterThan(0));
     if (Platform.isMacOS) {
       expect(firstSample['memoryPressure'], isA<String>());
+      expect(meta['memoryPressureCounts'], isA<Map>());
     }
   });
 }

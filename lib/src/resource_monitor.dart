@@ -65,6 +65,7 @@ class ResourceSample {
     'coordinatorCpuCores': _round2(coordinatorCpuCores),
     'coordinatorRssBytes': coordinatorRssBytes,
     if (systemCpuCores != null) 'systemCpuCores': _round2(systemCpuCores!),
+    if (systemMemoryBytes != null) 'systemMemoryBytes': systemMemoryBytes,
     if (availableMemoryBytes != null) 'availableMemoryBytes': availableMemoryBytes,
     if (memoryPressure != null) 'memoryPressure': memoryPressure!.name,
     'workers': {
@@ -250,26 +251,85 @@ class ResourceMonitor {
     return samples.fold<int>(0, (sum, s) => sum + s.rssBytes) ~/ samples.length;
   }
 
+  double? get peakSystemCpuCores {
+    double? best;
+    for (final sample in samples) {
+      final value = sample.systemCpuCores;
+      if (value != null && (best == null || value > best)) {
+        best = value;
+      }
+    }
+    return best;
+  }
+
+  int? get peakSystemMemoryBytes {
+    int? best;
+    for (final sample in samples) {
+      final value = sample.systemMemoryBytes;
+      if (value != null && (best == null || value > best)) {
+        best = value;
+      }
+    }
+    return best;
+  }
+
+  int? get minAvailableMemoryBytes {
+    int? lowest;
+    for (final sample in samples) {
+      final value = sample.availableMemoryBytes;
+      if (value != null && (lowest == null || value < lowest)) {
+        lowest = value;
+      }
+    }
+    return lowest;
+  }
+
+  Map<String, int> get memoryPressureCounts {
+    final counts = <MemoryPressure, int>{};
+    for (final sample in samples) {
+      final pressure = sample.memoryPressure;
+      if (pressure != null) {
+        counts[pressure] = (counts[pressure] ?? 0) + 1;
+      }
+    }
+    return {
+      for (final level in MemoryPressure.values)
+        if (counts[level] case final count?) level.name: count,
+    };
+  }
+
   Map<String, Object?> toJson({
     required int processors,
     required int workers,
     required int totalMs,
     required int testsMs,
     required List<TestTimelineEntry> tests,
-  }) => {
-    'meta': {
-      'processors': processors,
-      'workers': workers,
-      'totalMs': totalMs,
-      'testsMs': testsMs,
-      'avgCpuCores': _round2(avgCpuCores),
-      'peakCpuCores': _round2(peakCpuCores),
-      'avgRssBytes': avgRssBytes,
-      'peakRssBytes': peakRssBytes,
-    },
-    'samples': [for (final sample in samples) sample.toJson()],
-    'tests': [for (final entry in tests) entry.toJson()],
-  };
+    int? totalMemoryBytes,
+  }) {
+    final peakSysCpu = peakSystemCpuCores;
+    final peakSysMem = peakSystemMemoryBytes;
+    final minAvailMem = minAvailableMemoryBytes;
+    final pressureCounts = memoryPressureCounts;
+    return {
+      'meta': {
+        'processors': processors,
+        'workers': workers,
+        'totalMs': totalMs,
+        'testsMs': testsMs,
+        if (totalMemoryBytes != null) 'totalMemoryBytes': totalMemoryBytes,
+        'avgCpuCores': _round2(avgCpuCores),
+        'peakCpuCores': _round2(peakCpuCores),
+        if (peakSysCpu != null) 'peakSystemCpuCores': _round2(peakSysCpu),
+        'avgRssBytes': avgRssBytes,
+        'peakRssBytes': peakRssBytes,
+        if (peakSysMem != null) 'peakSystemMemoryBytes': peakSysMem,
+        if (minAvailMem != null) 'minAvailableMemoryBytes': minAvailMem,
+        if (pressureCounts.isNotEmpty) 'memoryPressureCounts': pressureCounts,
+      },
+      'samples': [for (final sample in samples) sample.toJson()],
+      'tests': [for (final entry in tests) entry.toJson()],
+    };
+  }
 }
 
 /// Samples total active CPU cores on Windows, macOS (via Mach `host_statistics`) and
