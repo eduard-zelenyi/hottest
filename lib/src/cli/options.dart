@@ -115,8 +115,12 @@ class Options {
     String? value(String name) => args[name];
 
     final env = environment ?? Platform.environment;
-    final envMemoryGuard = env['HOTTEST_MEMORY_GUARD']?.trim().toLowerCase();
-    final defaultMemoryGuard = envMemoryGuard != '0' && envMemoryGuard != 'off' && envMemoryGuard != 'false';
+    final rawMemoryGuard = env['HOTTEST_MEMORY_GUARD']?.trim();
+    final defaultMemoryGuard = switch (rawMemoryGuard?.toLowerCase()) {
+      null || '' || '1' || 'on' || 'true' || 'yes' => true,
+      '0' || 'off' || 'false' || 'no' => false,
+      _ => throw UsageException('HOTTEST_MEMORY_GUARD takes on/off, true/false, yes/no, or 1/0, got $rawMemoryGuard'),
+    };
     final memoryGuard = args.flag('memory-guard', orElse: defaultMemoryGuard);
 
     final watch = args.flag('watch');
@@ -204,8 +208,10 @@ class Options {
   /// is passed).
   final bool autoScaleWorkers;
 
-  /// Whether memory limits cap worker startup/scale-up and trigger emergency
-  /// retirement (`--no-memory-guard` or `HOTTEST_MEMORY_GUARD=off` disables it).
+  /// Whether memory limits cap worker startup/scale-up, trigger emergency
+  /// retirement, and recycle oversized Flutter workers by size
+  /// (`--no-memory-guard` or `HOTTEST_MEMORY_GUARD=off` disables them while
+  /// keeping the 200-engine cap).
   final bool memoryGuard;
 
   /// Internal: the pid of the run to fill the package kernels after.

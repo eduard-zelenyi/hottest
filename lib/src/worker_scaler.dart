@@ -17,8 +17,11 @@ typedef ScaleDecision = ({int delta, bool retireParked});
 /// Scales active concurrency up during wait-bound phases (tests spending most
 /// of their wall time on timers, I/O, or subprocesses), and scales back down
 /// toward [baseWorkers] when:
-/// - the workers use more memory than [workerMemoryBudget] (retiring parked
-///   workers first, then active ones between files, down to a single one), or
+/// - memory pressure requires shedding load: over [workerMemoryBudget] (or
+///   under macOS `critical` pressure), retiring parked workers first and then
+///   active workers between files down to a single worker; under macOS `normal`
+///   pressure, active workers stay unless workers alone exceed physical RAM
+///   minus [osReserveBytes], or
 /// - observed CPU saturates [scaleDownThresholdCpu] (e.g. when a suite shifts
 ///   from wait-bound files to CPU-bound files, or external load arrives).
 ///
@@ -107,7 +110,6 @@ class AdaptiveWorkerScaler {
     required List<ResourceSample> samples,
     int? claimableWork,
     int? sampleClockMs,
-    int? workerBaselineBytes,
   }) {
     if (activeWorkers <= 0 || samples.isEmpty) {
       return _hold;
@@ -125,12 +127,16 @@ class AdaptiveWorkerScaler {
             totalMemoryBytes: totalMemoryBytes,
             workerBytes: latestRss,
             availableBytes: latest.availableMemoryBytes,
+            pressure: pressure,
           )
         : null;
     final memoryCooldown = _lastMemoryDecisionMs != null && elapsedMs - _lastMemoryDecisionMs! < _memoryCooldownMs;
     final overBudget = budget != null && latestRss > budget;
     final pressureWarn = pressure == MemoryPressure.warn;
     final pressureCritical = pressure == MemoryPressure.critical;
+    // Honor OS `warn` pressure by shedding idle parked workers (warm-JIT cache)
+    // immediately instead of second-guessing the kernel; active workers only
+    // retire when over the strict byte budget or under `critical` pressure.
     if (memoryGuard && !memoryCooldown && (overBudget || pressureWarn || pressureCritical)) {
       if (liveWorkerCount > activeWorkers) {
         _lastDecisionMs = _lastMemoryDecisionMs = elapsedMs;
@@ -223,36 +229,13 @@ class AdaptiveWorkerScaler {
     }
     if (budget != null) {
       final alreadyLive = max(0, liveWorkerCount - activeWorkers);
-      final headroom = budget - latestRss;
-      final int maxNewSpawns;
-      if (headroom <= 0) {
-        maxNewSpawns = 0;
-      } else {
-        final typicalPerWorker = _typicalWorkerBytes(
-          recent.last,
-          fallbackCount: liveWorkerCount,
-          workerBaselineBytes: workerBaselineBytes,
-        );
-        final projectedPerWorker = (max(typicalPerWorker, _minPerWorkerBytes) * 1.15).round();
-        final fits = headroom ~/ max(1, projectedPerWorker);
-        if (!isFlutter) {
-          maxNewSpawns = pressure == MemoryPressure.warn ? min(fits, 1) : fits;
-        } else if (pressure == MemoryPressure.warn) {
-          // Under macOS `warn`, `availableMemoryBytes` is already the strict
-          // zero-compression estimate. Allow at most one measured worker per
-          // cooldown when strict headroom clearly fits so sticky yellow
-          // pressure doesn't freeze a light suite at 2 workers.
-          maxNewSpawns = min(
-            1,
-            _measuredFlutterSpawns(recent, liveWorkerCount, budget, workerBaselineBytes: workerBaselineBytes),
-          );
-        } else {
-          final conservative = max(0, budget ~/ initialWorkerReservation - liveWorkerCount);
-          maxNewSpawns = conservative > 0
-              ? min(fits, conservative)
-              : _measuredFlutterSpawns(recent, liveWorkerCount, budget, workerBaselineBytes: workerBaselineBytes);
-        }
-      }
+      final maxNewSpawns = _maxNewSpawns(
+        recent: recent,
+        liveWorkerCount: liveWorkerCount,
+        budget: budget,
+        latestRss: latestRss,
+        pressure: pressure,
+      );
       add = min(add, alreadyLive + maxNewSpawns);
     }
 
@@ -261,6 +244,37 @@ class AdaptiveWorkerScaler {
     }
     _lastDecisionMs = elapsedMs;
     return (delta: add, retireParked: false);
+  }
+
+  int _maxNewSpawns({
+    required List<ResourceSample> recent,
+    required int liveWorkerCount,
+    required int budget,
+    required int latestRss,
+    required MemoryPressure? pressure,
+  }) {
+    final headroom = budget - latestRss;
+    if (headroom <= 0) {
+      return 0;
+    }
+    final typicalPerWorker = _typicalWorkerBytes(recent.last, fallbackCount: liveWorkerCount);
+    final projectedPerWorker = (max(typicalPerWorker, _minPerWorkerBytes) * 1.15).round();
+    final fits = headroom ~/ max(1, projectedPerWorker);
+    if (!isFlutter) {
+      return pressure == MemoryPressure.warn ? min(fits, 1) : fits;
+    }
+    if (pressure == MemoryPressure.warn) {
+      // Under macOS `warn`, `availableMemoryBytes` is already the strict
+      // zero-compression estimate. Allow at most one measured worker per
+      // cooldown when strict headroom clearly fits so sticky yellow
+      // pressure doesn't freeze a light suite at 2 workers.
+      return min(1, _measuredFlutterSpawns(recent, liveWorkerCount, budget));
+    }
+    final conservative = max(0, budget ~/ initialWorkerReservation - liveWorkerCount);
+    if (conservative > 0) {
+      return min(fits, conservative);
+    }
+    return _measuredFlutterSpawns(recent, liveWorkerCount, budget);
   }
 
   bool _shouldRetireActive({required ResourceSample latest, required int? budget, required MemoryPressure? pressure}) {
@@ -279,24 +293,24 @@ class AdaptiveWorkerScaler {
     return budget != null && latest.rssBytes > budget;
   }
 
-  int _typicalWorkerBytes(ResourceSample sample, {required int fallbackCount, int? workerBaselineBytes}) {
+  /// Median RSS of live workers, so a single bloated worker does not inflate
+  /// the reservation while genuinely heavy suites still price new workers from
+  /// their observed steady-state footprint.
+  int _typicalWorkerBytes(ResourceSample sample, {required int fallbackCount}) {
     final sizes = [
       for (final entry in sample.workers.values)
         if (entry.rssBytes > 0) entry.rssBytes,
     ]..sort();
-    var typical = sizes.isEmpty ? sample.rssBytes ~/ max(1, fallbackCount) : sizes[sizes.length ~/ 2];
-    if (isFlutter && workerBaselineBytes != null && workerBaselineBytes > 0) {
-      // A fresh worker starts at baselineBytes and recycling bounds growth
-      // at max(floor, budget / workers); one old leaked worker should not
-      // inflate the startup reservation of a new one.
-      typical = min(typical, workerBaselineBytes + minRecycleGrowthBytes);
+    if (sizes.isEmpty) {
+      return sample.rssBytes ~/ max(1, fallbackCount);
     }
-    return typical;
+    final mid = sizes.length ~/ 2;
+    return sizes.length.isOdd ? sizes[mid] : (sizes[mid - 1] + sizes[mid]) ~/ 2;
   }
 
   // Once startup reservations are exhausted, charge only new processes for a
   // padded typical worker footprint. Live workers already count against budget.
-  int _measuredFlutterSpawns(List<ResourceSample> recent, int live, int budget, {int? workerBaselineBytes}) {
+  int _measuredFlutterSpawns(List<ResourceSample> recent, int live, int budget) {
     final last = recent.last;
     final span = last.tMs - recent.first.tMs;
     if (span <= 0 || live == 0) return 0;
@@ -326,7 +340,7 @@ class AdaptiveWorkerScaler {
     }
     final projectedGrowth = (growth * cooldownMs / span).ceil();
     final spare = min(budget - peakTotal, leastAvailable - osReserveBytes(total));
-    final typical = _typicalWorkerBytes(last, fallbackCount: live, workerBaselineBytes: workerBaselineBytes);
+    final typical = _typicalWorkerBytes(last, fallbackCount: live);
     // Give each new process at least 25% above the recycling floor and
     // leave another 128 MiB for fluctuations between memory samples.
     final reservation = max(measuredWorkerFloor * 5 ~/ 4, (typical * 1.15).ceil());
@@ -346,15 +360,24 @@ int osReserveBytes(int totalMemoryBytes) => min(maxOsReserveBytes, totalMemoryBy
 
 /// The memory all workers together may use: everything the machine has left
 /// plus what workers already hold, less [osReserveBytes], never exceeding
-/// [totalMemoryBytes] minus that reserve. Falls back to 75% of
-/// [totalMemoryBytes] only when [availableBytes] cannot be sampled.
-int? workerMemoryBudget({required int? totalMemoryBytes, required int workerBytes, required int? availableBytes}) {
+/// [totalMemoryBytes] minus that reserve. Returns 0 under
+/// [MemoryPressure.critical] and falls back to 55% of [totalMemoryBytes] when
+/// [availableBytes] cannot be sampled.
+int? workerMemoryBudget({
+  required int? totalMemoryBytes,
+  required int workerBytes,
+  required int? availableBytes,
+  MemoryPressure? pressure,
+}) {
+  if (pressure == MemoryPressure.critical) {
+    return 0;
+  }
   if (totalMemoryBytes == null) {
     return null;
   }
   final reserve = osReserveBytes(totalMemoryBytes);
   if (availableBytes == null) {
-    return (totalMemoryBytes * 0.75).round();
+    return (totalMemoryBytes * 0.55).round();
   }
   return min(max(0, totalMemoryBytes - reserve), max(0, workerBytes + availableBytes - reserve));
 }
@@ -365,12 +388,23 @@ const initialWorkerReservation = 1 << 30;
 
 /// How many Flutter workers fit in the memory currently left over.
 /// Keep at least one so the suite can make progress.
-int affordableWorkers(int workers, {required int? totalMemoryBytes, required int? availableBytes}) {
-  final budget = workerMemoryBudget(totalMemoryBytes: totalMemoryBytes, workerBytes: 0, availableBytes: availableBytes);
+int affordableWorkers(
+  int workers, {
+  required int? totalMemoryBytes,
+  required int? availableBytes,
+  MemoryPressure? pressure,
+}) {
+  final budget = workerMemoryBudget(
+    totalMemoryBytes: totalMemoryBytes,
+    workerBytes: 0,
+    availableBytes: availableBytes,
+    pressure: pressure,
+  );
   return budget == null ? workers : min(workers, max(1, budget ~/ initialWorkerReservation));
 }
 
-/// Initial reservation until the pool has measured its workers.
+/// Recycling floor for a worker that has only run one engine (before steady-state
+/// growth is measured) and maximum size eligible to be captured as baseline.
 const minBytesBeforeRecycle = 1536 * 1024 * 1024;
 
 /// After startup, recycle smaller workers as soon as they exceed their

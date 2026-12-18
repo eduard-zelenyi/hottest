@@ -131,17 +131,35 @@ system_usec 23456789
     expect(panicStrict, 951 * pageSize);
     expect(affordableWorkers(13, totalMemoryBytes: 64 << 30, availableBytes: panicStrict), 1);
 
-    // Critical pressure reports zero available headroom immediately.
+    // Critical pressure preserves the real strict measurement for logs and
+    // resources.json, while workerMemoryBudget and affordableWorkers enforce
+    // the critical gate directly.
+    final criticalStrict = macAvailableMemoryBytes(
+      pageSize: pageSize,
+      free: 50000,
+      purgeable: 10000,
+      fileBacked: 500000,
+      inactive: 500000,
+      pressure: MemoryPressure.critical,
+    );
+    expect(criticalStrict, 560000 * pageSize);
     expect(
-      macAvailableMemoryBytes(
-        pageSize: pageSize,
-        free: 50000,
-        purgeable: 10000,
-        fileBacked: 500000,
-        inactive: 500000,
+      workerMemoryBudget(
+        totalMemoryBytes: 64 << 30,
+        workerBytes: 4 << 30,
+        availableBytes: criticalStrict,
         pressure: MemoryPressure.critical,
       ),
       0,
+    );
+    expect(
+      affordableWorkers(
+        13,
+        totalMemoryBytes: 64 << 30,
+        availableBytes: criticalStrict,
+        pressure: MemoryPressure.critical,
+      ),
+      1,
     );
 
     // Normal pressure takes max(free - spec + purgeable + fileBacked, free + inactive)
@@ -200,6 +218,19 @@ system_usec 23456789
     expect(inContainer('8000'), 1500);
     expect(inContainer('max'), 256 * 1024);
     expect(linuxUsedMemoryBytes('MemTotal: 8 kB\nMemAvailable: 10 kB'), isNull);
+
+    // Container-scoped used memory matches the cgroup limit instead of host RAM.
+    const mb = 1024 * 1024;
+    final containerFiles = {
+      '/proc/meminfo': 'MemTotal: ${16 * 1024 * 1024} kB\nMemAvailable: ${10 * 1024 * 1024} kB\n',
+      '/sys/fs/cgroup/memory.max': '${512 * mb}\n',
+      '/sys/fs/cgroup/memory.current': '${200 * mb}\n',
+      '/sys/fs/cgroup/memory.stat': 'inactive_file ${50 * mb}\n',
+    };
+    expect(linuxSystemMemoryBytes(const ['/sys/fs/cgroup'], (path) => containerFiles[path]), 150 * mb);
+    // Uncapped process falls back to host MemTotal - MemAvailable.
+    containerFiles['/sys/fs/cgroup/memory.max'] = 'max\n';
+    expect(linuxSystemMemoryBytes(const ['/sys/fs/cgroup'], (path) => containerFiles[path]), 6 * 1024 * mb);
   });
 
   test('ResourceSample.toJson serializes all optional telemetry when present and omits nulls', () {

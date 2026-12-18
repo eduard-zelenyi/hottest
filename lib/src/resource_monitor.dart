@@ -119,7 +119,7 @@ typedef ProcessStat = ({int pid, int rssBytes, double pcpu, int cpuTimeMs});
 abstract interface class ResourceSampler {
   double? systemCpuCores(int tMs);
   int? systemMemoryBytes();
-  int? availableMemoryBytes({MemoryPressure? pressure});
+  int? memoryHeadroomBytes({MemoryPressure? pressure});
   MemoryPressure? memoryPressure();
   Future<List<ProcessStat>> processStats(List<int> pids);
   int processMemoryBytes(ProcessStat stat);
@@ -137,7 +137,7 @@ class _OsResourceSampler implements ResourceSampler {
   int? systemMemoryBytes() => _systemMemoryBytes();
 
   @override
-  int? availableMemoryBytes({MemoryPressure? pressure}) => unusedMemoryBytes(pressure: pressure);
+  int? memoryHeadroomBytes({MemoryPressure? pressure}) => unusedMemoryBytes(pressure: pressure);
 
   @override
   MemoryPressure? memoryPressure() => currentMemoryPressure();
@@ -176,6 +176,9 @@ class ResourceMonitor {
   final ResourceSampler _sampler;
   final int _coordinatorPid;
   final int Function() _nowMs;
+
+  /// Current monitor clock reading in milliseconds.
+  int get nowMs => _nowMs();
 
   double? clampSystemCpu(double? cores) => cores?.clamp(0.0, cpuCapacity);
 
@@ -274,7 +277,7 @@ class ResourceMonitor {
         workers: perWorker,
         systemCpuCores: systemCpu,
         systemMemoryBytes: systemMemory,
-        availableMemoryBytes: _sampler.availableMemoryBytes(pressure: pressure),
+        availableMemoryBytes: _sampler.memoryHeadroomBytes(pressure: pressure),
         memoryPressure: pressure,
       ),
     );
@@ -298,38 +301,23 @@ class ResourceMonitor {
     return samples.fold<int>(0, (sum, s) => sum + s.rssBytes) ~/ samples.length;
   }
 
-  double? get peakSystemCpuCores {
-    double? best;
-    for (final sample in samples) {
-      final value = sample.systemCpuCores;
-      if (value != null && (best == null || value > best)) {
-        best = value;
-      }
-    }
-    return best;
-  }
+  double? get peakSystemCpuCores => samples.fold<double?>(
+    null,
+    (best, s) => s.systemCpuCores == null ? best : (best == null ? s.systemCpuCores : max(best, s.systemCpuCores!)),
+  );
 
-  int? get peakSystemMemoryBytes {
-    int? best;
-    for (final sample in samples) {
-      final value = sample.systemMemoryBytes;
-      if (value != null && (best == null || value > best)) {
-        best = value;
-      }
-    }
-    return best;
-  }
+  int? get peakSystemMemoryBytes => samples.fold<int?>(
+    null,
+    (best, s) =>
+        s.systemMemoryBytes == null ? best : (best == null ? s.systemMemoryBytes : max(best, s.systemMemoryBytes!)),
+  );
 
-  int? get minAvailableMemoryBytes {
-    int? lowest;
-    for (final sample in samples) {
-      final value = sample.availableMemoryBytes;
-      if (value != null && (lowest == null || value < lowest)) {
-        lowest = value;
-      }
-    }
-    return lowest;
-  }
+  int? get minAvailableMemoryBytes => samples.fold<int?>(
+    null,
+    (lowest, s) => s.availableMemoryBytes == null
+        ? lowest
+        : (lowest == null ? s.availableMemoryBytes : min(lowest, s.availableMemoryBytes!)),
+  );
 
   Map<String, int> get memoryPressureCounts {
     final counts = <MemoryPressure, int>{};
@@ -619,9 +607,15 @@ int? _macSysctlInt32(String name) {
   final valueBuf = _macMalloc(4).cast<Int32>();
   final lenBuf = _macMalloc(sizeOf<IntPtr>()).cast<IntPtr>();
   if (nameBuf == nullptr || valueBuf == nullptr || lenBuf == nullptr) {
-    if (nameBuf != nullptr) _macFree(nameBuf.cast());
-    if (valueBuf != nullptr) _macFree(valueBuf.cast());
-    if (lenBuf != nullptr) _macFree(lenBuf.cast());
+    if (nameBuf != nullptr) {
+      _macFree(nameBuf.cast());
+    }
+    if (valueBuf != nullptr) {
+      _macFree(valueBuf.cast());
+    }
+    if (lenBuf != nullptr) {
+      _macFree(lenBuf.cast());
+    }
     return null;
   }
   try {
@@ -631,8 +625,6 @@ int? _macSysctlInt32(String name) {
     nameBuf[name.length] = 0;
     lenBuf.value = 4;
     return _macSysctlByName(nameBuf, valueBuf.cast(), lenBuf, nullptr, 0) == 0 ? valueBuf.value : null;
-  } on Object {
-    return null;
   } finally {
     _macFree(nameBuf.cast());
     _macFree(valueBuf.cast());
@@ -667,7 +659,9 @@ int? unusedMemoryBytes({MemoryPressure? pressure}) {
     return null;
   }
   if (Platform.isMacOS) {
-    final macPressure = pressure ?? currentMemoryPressure() ?? MemoryPressure.normal;
+    // Fall back to the strict zero-compression estimate when kernel pressure
+    // cannot be read, since counting inactive pages relies on the pressure gate.
+    final macPressure = pressure ?? currentMemoryPressure() ?? MemoryPressure.warn;
     // HOST_VM_INFO64, the start of vm_statistics64_data_t.
     return _macStatistics(
       4,
@@ -696,13 +690,14 @@ int? unusedMemoryBytes({MemoryPressure? pressure}) {
 ///
 /// In Mach `vm_statistics64`, `active + inactive + speculative` equals
 /// `external (fileBacked) + internal (anonymous)`, so `inactive` overlaps
-/// `fileBacked` (and `purgeable` can overlap `inactive`). Taking the larger of
-/// `free - speculative + purgeable + fileBacked` and `free + inactive` avoids
-/// double-counting while still counting cold inactive pages under normal
-/// pressure and excluding active apps, wired, and compressed pages. Note that
-/// `inactive` may include workers' own cold anonymous pages under `normal`
-/// pressure; the `total - reserve` clamp and `warn`/`critical` pressure gates
-/// bound growth.
+/// `fileBacked` (and `purgeable` can overlap `inactive`). Under `normal`
+/// pressure, taking the larger of `free - speculative + purgeable + fileBacked`
+/// and `free + inactive` avoids double-counting while still counting cold
+/// inactive pages and excluding active apps, wired, and compressed pages.
+/// Under `warn` and `critical` pressure, returns the strict zero-compression
+/// estimate `free - speculative + purgeable + fileBacked` so logs and
+/// `resources.json` keep real measurements while budget consumers enforce
+/// `MemoryPressure.critical` directly.
 int macAvailableMemoryBytes({
   required int pageSize,
   required int free,
@@ -712,12 +707,9 @@ int macAvailableMemoryBytes({
   int inactive = 0,
   MemoryPressure pressure = MemoryPressure.normal,
 }) {
-  if (pressure == MemoryPressure.critical) {
-    return 0;
-  }
   final freeWithoutSpeculative = max<int>(0, free - speculative);
   final strict = freeWithoutSpeculative + purgeable + fileBacked;
-  if (pressure == MemoryPressure.warn) {
+  if (pressure != MemoryPressure.normal) {
     return strict * pageSize;
   }
   final nonActive = max<int>(0, free) + max<int>(0, inactive);
@@ -772,6 +764,23 @@ int? linuxUsedMemoryBytes(String meminfo) {
   return used < 0 ? null : used * 1024;
 }
 
+/// Used memory in bytes in the same scope as [availableMemoryBytes] and
+/// [linuxMemoryHeadroom]: the container's used memory when a cgroup v2 limit
+/// caps this process, or host `MemTotal - MemAvailable` otherwise.
+int? linuxSystemMemoryBytes(Iterable<String> directories, String? Function(String) read) {
+  final meminfo = read('/proc/meminfo') ?? '';
+  final limit = tightestMemoryLimit(directories, read);
+  if (limit == null) {
+    return linuxUsedMemoryBytes(meminfo);
+  }
+  final total = usableMemoryBytes(meminfo: meminfo, memoryMax: '$limit');
+  final headroom = linuxMemoryHeadroom(directories, read);
+  if (total == null || headroom == null) {
+    return null;
+  }
+  return max(0, total - headroom);
+}
+
 final _macPageSize = DynamicLibrary.process().lookupFunction<Int32 Function(), int Function()>('getpagesize')();
 
 int? _systemMemoryBytes() {
@@ -779,7 +788,7 @@ int? _systemMemoryBytes() {
     return windowsPhysicalMemory(used: true);
   }
   if (Platform.isLinux) {
-    return linuxUsedMemoryBytes(_readFileOrNull('/proc/meminfo') ?? '');
+    return linuxSystemMemoryBytes(memoryCgroups, _readFileOrNull);
   }
   if (Platform.isMacOS) {
     final total = availableMemoryBytes();

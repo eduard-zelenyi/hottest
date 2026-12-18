@@ -101,7 +101,7 @@ class _SimulatedHost implements ResourceSampler {
 
   @override
   int? systemMemoryBytes() {
-    final avail = availableMemoryBytes(pressure: memoryPressure());
+    final avail = memoryHeadroomBytes(pressure: memoryPressure());
     return avail == null ? null : max(0, totalMemoryBytes - avail);
   }
 
@@ -113,7 +113,7 @@ class _SimulatedHost implements ResourceSampler {
   }
 
   @override
-  int? availableMemoryBytes({MemoryPressure? pressure}) {
+  int? memoryHeadroomBytes({MemoryPressure? pressure}) {
     final ext = externalAt(nowMs);
     final workerRss = totalWorkerRssBytes;
     switch (os) {
@@ -133,7 +133,7 @@ class _SimulatedHost implements ResourceSampler {
           purgeable: purgeable ~/ pageSize,
           fileBacked: fileBacked ~/ pageSize,
           inactive: inactive ~/ pageSize,
-          pressure: pressure ?? memoryPressure() ?? MemoryPressure.normal,
+          pressure: pressure ?? memoryPressure() ?? MemoryPressure.warn,
         );
       case _SimulatedOs.linuxCgroup:
         final hostAvail = max(0, totalMemoryBytes - ext.activeOrWiredBytes - coordinatorRssBytes - workerRss);
@@ -240,28 +240,21 @@ Future<_SimulationResult> _runSimulation({
       ? min(totalMemoryBytes, externalAt(0).cgroupLimitBytes ?? totalMemoryBytes)
       : totalMemoryBytes;
 
-  final startWorkers = isFlutter && memoryGuard
-      ? affordableWorkers(
-          requestedWorkers,
-          totalMemoryBytes: effectiveTotalMemory,
-          availableBytes: host.availableMemoryBytes(),
-        )
-      : requestedWorkers;
+  final startupPressure = host.memoryPressure();
+  final startWorkers = startupWorkerCount(
+    requestedWorkers: requestedWorkers,
+    isFlutter: isFlutter,
+    memoryGuard: memoryGuard,
+    totalMemoryBytes: effectiveTotalMemory,
+    availableBytes: host.memoryHeadroomBytes(pressure: startupPressure),
+    pressure: startupPressure,
+  );
 
   final files = <String, List<int>>{
     for (var i = 0; i < fileCount; i++) 'test/file_${i.toString().padLeft(3, '0')}_test.dart': [i],
   };
   final scheduler = FileScheduler(files, expectedMs: (_) => fileDurationMs, workers: startWorkers);
   final concurrency = WorkerConcurrency(scheduler, live: startWorkers);
-  final scaler = AdaptiveWorkerScaler(
-    processors: processors,
-    baseWorkers: requestedWorkers,
-    maxWorkers: autoScale ? null : requestedWorkers,
-    totalMemoryBytes: effectiveTotalMemory,
-    isFlutter: isFlutter,
-    memoryGuard: memoryGuard,
-  );
-
   final monitor = ResourceMonitor(
     clock: Stopwatch(),
     liveWorkers: () => [for (final w in host.readyLiveWorkers) (workerId: w.workerId, pid: w.pid)],
@@ -271,6 +264,36 @@ Future<_SimulationResult> _runSimulation({
     coordinatorPid: _SimulatedHost.coordinatorPid,
     nowMs: () => host.nowMs,
   );
+  final options = Options.parse([
+    if (explicitWorkers != null) '--workers=$explicitWorkers',
+    if (!memoryGuard) '--no-memory-guard',
+  ], environment: const {});
+  final scaler = createWorkerScaler(
+    resourceMonitor: monitor,
+    keepsWorkers: false,
+    isFlutter: isFlutter,
+    options: Options(
+      workers: requestedWorkers,
+      autoScaleWorkers: autoScale,
+      memoryGuard: options.memoryGuard,
+      dartFlags: null,
+      name: null,
+      forceCompile: false,
+      watch: false,
+      excludes: const {},
+      paths: const ['test'],
+      isolation: Isolation.file,
+      verbose: false,
+      totalShards: 1,
+      shardIndex: 0,
+      seed: null,
+      fileReporters: const [],
+      coveragePath: null,
+      allowNetwork: false,
+      sdk: null,
+    ),
+    totalMemoryBytes: effectiveTotalMemory,
+  )!;
 
   var nextId = 10;
   _SimulatedWorker spawnWorker(int slot, {required bool immediate}) {
@@ -298,14 +321,6 @@ Future<_SimulationResult> _runSimulation({
   var peakTotalCgroup = 0;
   final decisions = <({int tMs, ScaleDecision decision, int activeAfter, int liveAfter})>[];
 
-  int? medianBaseline() {
-    final baselines = [
-      for (final w in workers)
-        if (!w.retired && w.baselineBytes != null) w.baselineBytes!,
-    ]..sort();
-    return baselines.isEmpty ? null : baselines[baselines.length ~/ 2];
-  }
-
   void assignWork() {
     for (final w in workers) {
       if (w.retired || w.readyAtMs > host.nowMs) continue;
@@ -314,7 +329,7 @@ Future<_SimulationResult> _runSimulation({
       if (w.parked) {
         if (concurrency.tryResume(w.slot)) {
           w.parked = false;
-        } else if (concurrency.retireParked) {
+        } else if (shouldRetireParkedWorker(concurrency, keepsWorkers: false)) {
           w.retired = true;
           w.parked = false;
           concurrency.finished(w.slot);
@@ -333,7 +348,7 @@ Future<_SimulationResult> _runSimulation({
           .length;
       if (concurrency.active > scheduler.workers && readyCount > 1 && concurrency.tryPark(w.slot)) {
         w.parked = true;
-        if (concurrency.retireParked) {
+        if (shouldRetireParkedWorker(concurrency, keepsWorkers: false)) {
           w.retired = true;
           w.parked = false;
           concurrency.finished(w.slot);
@@ -351,40 +366,41 @@ Future<_SimulationResult> _runSimulation({
         continue;
       }
 
-      // Check recycling before starting the next isolated file.
-      if (isFlutter && w.enginesSpawned > 0) {
-        final bool recycle;
-        if (!memoryGuard) {
-          recycle = w.enginesSpawned >= maxEnginesBeforeRecycle;
-        } else {
-          final latest = monitor.samples.lastOrNull;
-          recycle = concurrency.shouldRecycleFlutterWorker(
-            engines: w.enginesSpawned,
-            totalMemoryBytes: effectiveTotalMemory,
-            workerBytes: w.rssBytes,
-            baselineBytes: w.baselineBytes,
-            budgetBytes: workerMemoryBudget(
-              totalMemoryBytes: effectiveTotalMemory,
-              workerBytes: latest?.rssBytes ?? host.totalWorkerRssBytes,
-              availableBytes: latest?.availableMemoryBytes ?? host.availableMemoryBytes(),
-            ),
-            workerCount: latest?.workers.length,
-          );
-        }
-        if (recycle) {
-          recycles++;
-          final id = nextId++;
-          w
-            ..workerId = id
-            ..pid = 1000 + id
-            ..rssBytes = baseWorkerRssBytes
-            ..baselineBytes = null
-            ..enginesSpawned = 0
-            ..cpuTimeMs = 0
-            ..readyAtMs = host.nowMs + spawnLatencyMs;
-          scheduler.giveBack([next]);
-          continue;
-        }
+      // Check recycling before starting the next isolated file via the real
+      // WorkerPool helper functions.
+      final latest = freshResourceSample(monitor);
+      if (isFlutter && w.enginesSpawned > 0 && memoryGuard) {
+        w.baselineBytes = recordWorkerBaseline(
+          currentBaselineBytes: w.baselineBytes,
+          enginesSpawned: w.enginesSpawned,
+          workerBytes: w.rssBytes,
+        );
+      }
+      final recycle = shouldRecycleWorker(
+        concurrency: concurrency,
+        isFlutter: isFlutter,
+        memoryGuard: memoryGuard,
+        enginesSpawned: w.enginesSpawned,
+        totalMemoryBytes: effectiveTotalMemory,
+        workerBytes: w.rssBytes,
+        baselineBytes: w.baselineBytes,
+        sample: latest,
+        fallbackAvailableBytes: host.memoryHeadroomBytes,
+        fallbackPressure: host.memoryPressure,
+      );
+      if (recycle) {
+        recycles++;
+        final id = nextId++;
+        w
+          ..workerId = id
+          ..pid = 1000 + id
+          ..rssBytes = baseWorkerRssBytes
+          ..baselineBytes = null
+          ..enginesSpawned = 0
+          ..cpuTimeMs = 0
+          ..readyAtMs = host.nowMs + spawnLatencyMs;
+        scheduler.giveBack([next]);
+        continue;
       }
 
       w.activeFileIndex = next;
@@ -392,9 +408,6 @@ Future<_SimulationResult> _runSimulation({
       w.enginesSpawned++;
       final extra = extraFileBytes == null ? 0 : extraFileBytes(next);
       w.rssBytes += (w.enginesSpawned == 1 ? 0 : leakPerFileBytes) + extra;
-      if (w.baselineBytes == null && (w.enginesSpawned == 1 || w.rssBytes <= minBytesBeforeRecycle)) {
-        w.baselineBytes = w.rssBytes;
-      }
     }
   }
 
@@ -444,7 +457,6 @@ Future<_SimulationResult> _runSimulation({
         claimableWork: scheduler.claimableWork,
         samples: monitor.samples,
         sampleClockMs: host.nowMs,
-        workerBaselineBytes: medianBaseline(),
       );
       if (decision.delta != 0 || decision.retireParked) {
         final extra = concurrency.apply(decision);
@@ -536,8 +548,11 @@ void main() {
   });
 
   test('Issue #62 replay: 8-core 32 GiB macOS busy desktop with -j 4 keeps all 4 heavy workers busy', () async {
-    // Mirrors issue #62: 32 GiB Mac with ~5.7 GiB file-backed + ~7.7 GiB inactive,
-    // NORMAL pressure, heavy widget tests where workers leak 120 MiB/file.
+    // Mirrors issue #62: 32 GiB Mac with 17 GiB active/wired, 11 GiB cold
+    // inactive pages, and only 2 GiB file-backed cache under NORMAL pressure.
+    // Without counting inactive pages, strict headroom (~4.1 GiB - 2 GiB reserve)
+    // would cap startup at 2 workers; with inactive pages counted, all 4 start
+    // and stay active while running heavy leaking widget test files.
     final result = await _runSimulation(
       os: _SimulatedOs.macOS,
       processors: 8,
@@ -545,13 +560,13 @@ void main() {
       explicitWorkers: 4,
       fileCount: 80,
       fileDurationMs: 2000,
-      baseWorkerRssBytes: 700 * _mib,
-      leakPerFileBytes: 120 * _mib,
+      baseWorkerRssBytes: 1200 * _mib,
+      leakPerFileBytes: 150 * _mib,
       externalAt: (_) => (
         cpuCores: 1.0,
-        activeOrWiredBytes: 14 * _gib,
-        inactiveBytes: 8 * _gib,
-        fileBackedBytes: 5 * _gib,
+        activeOrWiredBytes: 17 * _gib,
+        inactiveBytes: 11 * _gib,
+        fileBackedBytes: 2 * _gib,
         purgeableBytes: 200 * _mib,
         pressureLevel: 1,
         cgroupLimitBytes: null,
@@ -689,6 +704,11 @@ void main() {
     expect(result.completedFiles, 140);
     expect(result.retiredForMemory, greaterThan(0));
     expect(result.minActiveWorkers, greaterThanOrEqualTo(1));
+    // Critical samples keep the real strict availableMemoryBytes measurement
+    // instead of reporting fake 0.00 GB free.
+    final criticalSamples = result.samples.where((s) => s.memoryPressure == MemoryPressure.critical).toList();
+    expect(criticalSamples, isNotEmpty);
+    expect(criticalSamples.any((s) => (s.availableMemoryBytes ?? 0) > 0), isTrue);
     // Must shed workers during the spike and scale back up after t=25s.
     expect(result.decisions.any((d) => d.tMs >= 15000 && d.tMs < 26000 && d.decision.delta < 0), isTrue);
     expect(result.decisions.any((d) => d.tMs >= 26000 && d.decision.delta > 0), isTrue);
@@ -945,6 +965,34 @@ void main() {
       expect(result.retiredForMemory, 0);
       // 80 files across 8 workers = 10 engines/worker (< maxEnginesBeforeRecycle = 200) -> 0 recycles.
       expect(result.recycles, 0);
+
+      // With >200 engines on one worker, --no-memory-guard still recycles at
+      // maxEnginesBeforeRecycle (200) rather than growing forever.
+      final capped = await _runSimulation(
+        os: _SimulatedOs.macOS,
+        processors: 8,
+        totalMemoryBytes: 32 * _gib,
+        explicitWorkers: 1,
+        memoryGuard: false,
+        fileCount: maxEnginesBeforeRecycle + 5,
+        fileDurationMs: 250,
+        baseWorkerRssBytes: 600 * _mib,
+        leakPerFileBytes: 50 * _mib,
+        externalAt: (_) => (
+          cpuCores: 0.5,
+          activeOrWiredBytes: 28 * _gib,
+          inactiveBytes: 0,
+          fileBackedBytes: 0,
+          purgeableBytes: 0,
+          pressureLevel: 4,
+          cgroupLimitBytes: null,
+          cgroupSiblingBytes: 0,
+          cgroupInactiveFileBytes: 0,
+        ),
+        workerCpuCoresAt: (_, _) => 0.8,
+      );
+      expect(capped.completedFiles, maxEnginesBeforeRecycle + 5);
+      expect(capped.recycles, 1);
     },
   );
 }
