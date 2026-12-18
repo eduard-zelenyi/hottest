@@ -136,7 +136,7 @@ class AdaptiveWorkerScaler {
         _lastDecisionMs = _lastMemoryDecisionMs = elapsedMs;
         return (delta: 0, retireParked: true);
       }
-      if (activeWorkers > 1 && _shouldRetireActive(samples: samples, budget: budget, pressure: pressure)) {
+      if (activeWorkers > 1 && _shouldRetireActive(latest: latest, budget: budget, pressure: pressure)) {
         final excessBytes = budget == null ? 0 : max(0, latestRss - budget);
         final perWorkerBytes = max(_minPerWorkerBytes, latestRss ~/ max(1, liveWorkerCount));
         final remove = max(1, (excessBytes / perWorkerBytes).ceil()).clamp(1, activeWorkers - 1);
@@ -254,24 +254,10 @@ class AdaptiveWorkerScaler {
     return (delta: add, retireParked: false);
   }
 
-  bool _shouldRetireActive({
-    required List<ResourceSample> samples,
-    required int? budget,
-    required MemoryPressure? pressure,
-  }) {
-    final latest = samples.last;
+  bool _shouldRetireActive({required ResourceSample latest, required int? budget, required MemoryPressure? pressure}) {
     final total = totalMemoryBytes;
     if (pressure == MemoryPressure.critical) {
       return true;
-    }
-    if (pressure == MemoryPressure.warn) {
-      if (budget != null && latest.rssBytes > budget) {
-        return true;
-      }
-      final window = samples.where((s) => s.tMs >= latest.tMs - 1500).toList();
-      return window.length >= 2 &&
-          window.last.tMs - window.first.tMs >= 1000 &&
-          window.every((s) => s.memoryPressure == MemoryPressure.warn || s.memoryPressure == MemoryPressure.critical);
     }
     if (pressure == MemoryPressure.normal) {
       // On macOS, the kernel reports normal pressure while compressing idle
@@ -279,30 +265,9 @@ class AdaptiveWorkerScaler {
       // alone exceed physical RAM minus the OS reserve.
       return total != null && latest.rssBytes > max(0, total - osReserveBytes(total));
     }
-    // Platforms without a kernel pressure signal (Linux/Windows).
-    if (budget == null || latest.rssBytes <= budget) {
-      return false;
-    }
-    final available = latest.availableMemoryBytes;
-    if (available == null || total == null) {
-      return true;
-    }
-    final reserve = osReserveBytes(total);
-    if (available < reserve ~/ 2) {
-      return true;
-    }
-    final window = samples.where((s) => s.tMs >= latest.tMs - 1000).toList();
-    if (window.length <= 1) {
-      return true;
-    }
-    return window.every((sample) {
-      final sampleBudget = workerMemoryBudget(
-        totalMemoryBytes: total,
-        workerBytes: sample.rssBytes,
-        availableBytes: sample.availableMemoryBytes,
-      );
-      return sampleBudget != null && sample.rssBytes > sampleBudget;
-    });
+    // Under macOS `warn` (which uses the strict zero-compression byte estimate)
+    // and on platforms without a kernel pressure signal, retire when over budget.
+    return budget != null && latest.rssBytes > budget;
   }
 
   int _typicalWorkerBytes(ResourceSample sample, {required int fallbackCount, int? workerBaselineBytes}) {
@@ -313,7 +278,8 @@ class AdaptiveWorkerScaler {
     var typical = sizes.isEmpty ? sample.rssBytes ~/ max(1, fallbackCount) : sizes[sizes.length ~/ 2];
     if (isFlutter && workerBaselineBytes != null && workerBaselineBytes > 0) {
       // A fresh worker starts at baselineBytes and recycling bounds growth
-      // above it; one old leaked worker should not inflate the cost of a new one.
+      // at max(floor, budget / workers); one old leaked worker should not
+      // inflate the startup reservation of a new one.
       typical = min(typical, workerBaselineBytes + minRecycleGrowthBytes);
     }
     return typical;

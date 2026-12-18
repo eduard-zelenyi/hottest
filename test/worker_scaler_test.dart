@@ -835,7 +835,7 @@ MemFree:        16000000 kB
     );
 
     // Warn pressure blocks scale-up even when availableMemoryBytes looks high,
-    // and retires active workers when sustained.
+    // and does not retire active workers while within the strict byte budget.
     expect(
       scaler.decide(
         elapsedMs: 10000,
@@ -843,55 +843,69 @@ MemFree:        16000000 kB
         liveWorkerCount: 4,
         remainingWorkMs: 600000,
         samples: [
+          for (final t in [9000, 9500, 10000])
+            _sample(
+              tMs: t,
+              cpuCores: 2.0,
+              rssBytes: 6 * gb,
+              workerCount: 4,
+              availableMemoryBytes: 6 * gb,
+              memoryPressure: MemoryPressure.warn,
+            ),
+        ],
+      ),
+      (delta: 0, retireParked: false),
+    );
+
+    // Warn pressure retires parked workers immediately, and retires active
+    // workers once over the strict byte budget (available < 2 GiB reserve).
+    expect(
+      scaler.decide(
+        elapsedMs: 11000,
+        activeWorkers: 4,
+        liveWorkerCount: 6,
+        remainingWorkMs: 600000,
+        samples: [
           _sample(
-            tMs: 9500,
+            tMs: 11000,
             cpuCores: 2.0,
             rssBytes: 6 * gb,
-            workerCount: 4,
-            availableMemoryBytes: 6 * gb,
-            memoryPressure: MemoryPressure.normal,
-          ),
-          _sample(
-            tMs: 10000,
-            cpuCores: 2.0,
-            rssBytes: 6 * gb,
-            workerCount: 4,
+            workerCount: 6,
             availableMemoryBytes: 6 * gb,
             memoryPressure: MemoryPressure.warn,
           ),
         ],
       ),
-      (delta: 0, retireParked: false),
+      (delta: 0, retireParked: true),
     );
-    final sustainedWarn = scaler.decide(
-      elapsedMs: 12000,
-      activeWorkers: 4,
-      liveWorkerCount: 4,
-      remainingWorkMs: 600000,
-      samples: [
-        for (final t in [10500, 11250, 12000])
-          _sample(
-            tMs: t,
-            cpuCores: 2.0,
-            rssBytes: 6 * gb,
-            workerCount: 4,
-            availableMemoryBytes: 6 * gb,
-            memoryPressure: MemoryPressure.warn,
-          ),
-      ],
-    );
-    expect(sustainedWarn.delta, lessThan(0));
-    expect(sustainedWarn.retireParked, isTrue);
-
-    // Critical pressure retires active workers immediately.
-    final critical = scaler.decide(
-      elapsedMs: 15000,
+    final warnOverBudget = scaler.decide(
+      elapsedMs: 13000,
       activeWorkers: 4,
       liveWorkerCount: 4,
       remainingWorkMs: 600000,
       samples: [
         _sample(
-          tMs: 15000,
+          tMs: 13000,
+          cpuCores: 2.0,
+          rssBytes: 6 * gb,
+          workerCount: 4,
+          availableMemoryBytes: 1 * gb,
+          memoryPressure: MemoryPressure.warn,
+        ),
+      ],
+    );
+    expect(warnOverBudget.delta, lessThan(0));
+    expect(warnOverBudget.retireParked, isTrue);
+
+    // Critical pressure retires active workers immediately.
+    final critical = scaler.decide(
+      elapsedMs: 16000,
+      activeWorkers: 4,
+      liveWorkerCount: 4,
+      remainingWorkMs: 600000,
+      samples: [
+        _sample(
+          tMs: 16000,
           cpuCores: 2.0,
           rssBytes: 6 * gb,
           workerCount: 4,
@@ -902,32 +916,6 @@ MemFree:        16000000 kB
     );
     expect(critical.delta, lessThan(0));
     expect(critical.retireParked, isTrue);
-  });
-
-  test('ignores a single transient soft memory dip on platforms without pressure signals', () {
-    final scaler = AdaptiveWorkerScaler(processors: 8, baseWorkers: 6, totalMemoryBytes: 32 * gb, isFlutter: true);
-    // Reserve is 2 GiB; a single dip to 1.5 GiB (above reserve/2 = 1 GiB) after
-    // healthy samples does not immediately retire active workers.
-    expect(
-      scaler.decide(
-        elapsedMs: 8000,
-        activeWorkers: 6,
-        liveWorkerCount: 6,
-        remainingWorkMs: 600000,
-        samples: [
-          _sample(tMs: 7500, cpuCores: 4.0, rssBytes: 10 * gb, workerCount: 6, availableMemoryBytes: 4 * gb),
-          _sample(tMs: 7750, cpuCores: 4.0, rssBytes: 10 * gb, workerCount: 6, availableMemoryBytes: 4 * gb),
-          _sample(
-            tMs: 8000,
-            cpuCores: 4.0,
-            rssBytes: 10 * gb,
-            workerCount: 6,
-            availableMemoryBytes: (1.5 * gb).round(),
-          ),
-        ],
-      ),
-      (delta: 0, retireParked: false),
-    );
   });
 
   test('memoryGuard: false disables RAM-driven retirement and spawn caps', () {

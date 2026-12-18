@@ -590,7 +590,10 @@ int? unusedMemoryBytes({MemoryPressure? pressure}) {
 /// `fileBacked` (and `purgeable` can overlap `inactive`). Taking the larger of
 /// `free - speculative + purgeable + fileBacked` and `free + inactive` avoids
 /// double-counting while still counting cold inactive pages under normal
-/// pressure and excluding active apps, wired, and compressed pages.
+/// pressure and excluding active apps, wired, and compressed pages. Note that
+/// `inactive` may include workers' own cold anonymous pages under `normal`
+/// pressure; the `total - reserve` clamp and `warn`/`critical` pressure gates
+/// bound growth.
 int macAvailableMemoryBytes({
   required int pageSize,
   required int free,

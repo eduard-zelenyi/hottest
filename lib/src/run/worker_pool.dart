@@ -495,6 +495,9 @@ class WorkerPool {
       if (!_sdk.isFlutter || worker.enginesSpawned == 0) {
         return false;
       }
+      if (!_options.memoryGuard) {
+        return worker.enginesSpawned >= maxEnginesBeforeRecycle;
+      }
       var sample = resourceMonitor?.samples.lastOrNull;
       if (sample != null && resourceMonitor!.clock.elapsedMilliseconds - sample.tMs > 5000) {
         // Too old to tell how large the worker is.
@@ -515,15 +518,13 @@ class WorkerPool {
       return concurrency.shouldRecycleFlutterWorker(
         engines: worker.enginesSpawned,
         totalMemoryBytes: totalMemoryBytes,
-        workerBytes: _options.memoryGuard ? bytes : null,
+        workerBytes: bytes,
         baselineBytes: worker.baselineBytes,
-        budgetBytes: _options.memoryGuard
-            ? workerMemoryBudget(
-                totalMemoryBytes: totalMemoryBytes,
-                workerBytes: sample?.rssBytes ?? bytes ?? 0,
-                availableBytes: sample?.availableMemoryBytes ?? unusedMemoryBytes(),
-              )
-            : null,
+        budgetBytes: workerMemoryBudget(
+          totalMemoryBytes: totalMemoryBytes,
+          workerBytes: sample?.rssBytes ?? bytes ?? 0,
+          availableBytes: sample?.availableMemoryBytes ?? unusedMemoryBytes(),
+        ),
         workerCount: sample?.workers.length,
       );
     }
