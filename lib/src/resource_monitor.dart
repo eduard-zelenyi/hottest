@@ -114,6 +114,42 @@ class TestTimelineEntry {
 /// Raw OS sample of one process.
 typedef ProcessStat = ({int pid, int rssBytes, double pcpu, int cpuTimeMs});
 
+/// Abstracts OS CPU, process, and memory reads so [ResourceMonitor] can be
+/// driven deterministically in unit tests and full scaling simulations.
+abstract interface class ResourceSampler {
+  double? systemCpuCores(int tMs);
+  int? systemMemoryBytes();
+  int? availableMemoryBytes({MemoryPressure? pressure});
+  MemoryPressure? memoryPressure();
+  Future<List<ProcessStat>> processStats(List<int> pids);
+  int processMemoryBytes(ProcessStat stat);
+}
+
+class _OsResourceSampler implements ResourceSampler {
+  _OsResourceSampler({required int processors}) : _systemCpu = _SystemCpuSampler(processors: processors);
+
+  final _SystemCpuSampler _systemCpu;
+
+  @override
+  double? systemCpuCores(int tMs) => _systemCpu.sample(tMs);
+
+  @override
+  int? systemMemoryBytes() => _systemMemoryBytes();
+
+  @override
+  int? availableMemoryBytes({MemoryPressure? pressure}) => unusedMemoryBytes(pressure: pressure);
+
+  @override
+  MemoryPressure? memoryPressure() => currentMemoryPressure();
+
+  @override
+  Future<List<ProcessStat>> processStats(List<int> pids) => _readProcessStats(pids);
+
+  @override
+  int processMemoryBytes(ProcessStat stat) =>
+      Platform.isMacOS ? macFootprintBytes(stat.pid) ?? stat.rssBytes : stat.rssBytes;
+}
+
 /// Periodically samples CPU core usage and memory of the coordinator,
 /// all live worker processes, and total machine CPU with negligible overhead.
 class ResourceMonitor {
@@ -124,15 +160,22 @@ class ResourceMonitor {
     this.sampleMemory = false,
     this.keepHistory = true,
     num? processors,
+    ResourceSampler? sampler,
+    int? coordinatorPid,
+    int Function()? nowMs,
   }) : cpuCapacity = processors?.toDouble() ?? availableCpuCapacity(),
-       _systemCpu = _SystemCpuSampler(processors: processors?.ceil() ?? availableProcessors());
+       _sampler = sampler ?? _OsResourceSampler(processors: processors?.ceil() ?? availableProcessors()),
+       _coordinatorPid = coordinatorPid ?? pid,
+       _nowMs = nowMs ?? (() => clock.elapsedMilliseconds);
 
   final Stopwatch clock;
   final Iterable<({int workerId, int pid})> Function() liveWorkers;
   final Duration interval;
   final bool sampleMemory;
   final double cpuCapacity;
-  final _SystemCpuSampler _systemCpu;
+  final ResourceSampler _sampler;
+  final int _coordinatorPid;
+  final int Function() _nowMs;
 
   double? clampSystemCpu(double? cores) => cores?.clamp(0.0, cpuCapacity);
 
@@ -161,6 +204,10 @@ class ResourceMonitor {
     await _inFlight;
   }
 
+  /// Collects a single sample immediately. Useful for deterministic tests and
+  /// simulations without wall-clock timers.
+  Future<void> sampleOnce() => _sample();
+
   void _triggerSample() {
     if (_stopped || _inFlight != null) {
       return;
@@ -173,12 +220,12 @@ class ResourceMonitor {
     for (final entry in liveWorkers()) {
       workersByPid[entry.pid] = entry.workerId;
     }
-    final pids = [pid, ...workersByPid.keys];
-    _prev.removeWhere((processId, _) => processId != pid && !workersByPid.containsKey(processId));
-    final tMs = clock.elapsedMilliseconds;
-    final systemMemory = sampleMemory ? _systemMemoryBytes() : null;
-    final rawSystemCpu = _systemCpu.sample(tMs);
-    final stats = await _readProcessStats(pids);
+    final pids = [_coordinatorPid, ...workersByPid.keys];
+    _prev.removeWhere((processId, _) => processId != _coordinatorPid && !workersByPid.containsKey(processId));
+    final tMs = _nowMs();
+    final systemMemory = sampleMemory ? _sampler.systemMemoryBytes() : null;
+    final rawSystemCpu = _sampler.systemCpuCores(tMs);
+    final stats = await _sampler.processStats(pids);
     if (stats.isEmpty) {
       return;
     }
@@ -188,7 +235,7 @@ class ResourceMonitor {
     var coordinatorRss = 0;
     final perWorker = <int, ({double cpuCores, int rssBytes})>{};
     for (final stat in stats) {
-      final bytes = Platform.isMacOS ? macFootprintBytes(stat.pid) ?? stat.rssBytes : stat.rssBytes;
+      final bytes = _sampler.processMemoryBytes(stat);
       final previous = _prev[stat.pid];
       final double cpuCores;
       if (previous != null && tMs > previous.tMs && stat.cpuTimeMs >= previous.cpuTimeMs) {
@@ -198,7 +245,7 @@ class ResourceMonitor {
       }
       _prev[stat.pid] = (tMs: tMs, cpuTimeMs: stat.cpuTimeMs);
 
-      if (stat.pid == pid) {
+      if (stat.pid == _coordinatorPid) {
         coordinatorCpu = cpuCores;
         coordinatorRss = bytes;
         continue;
@@ -215,7 +262,7 @@ class ResourceMonitor {
     // (Linux `ps time` has 1-second resolution and oscillates per 500ms sample;
     // AdaptiveWorkerScaler compares window averages instead).
     final systemCpu = clampSystemCpu(rawSystemCpu);
-    final pressure = currentMemoryPressure();
+    final pressure = _sampler.memoryPressure();
     if (!keepHistory) samples.clear();
     samples.add(
       ResourceSample(
@@ -227,7 +274,7 @@ class ResourceMonitor {
         workers: perWorker,
         systemCpuCores: systemCpu,
         systemMemoryBytes: systemMemory,
-        availableMemoryBytes: unusedMemoryBytes(pressure: pressure),
+        availableMemoryBytes: _sampler.availableMemoryBytes(pressure: pressure),
         memoryPressure: pressure,
       ),
     );
