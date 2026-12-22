@@ -246,13 +246,15 @@ class Worker {
   /// The coverage snapshot underway.
   Future<void>? snapshotting;
 
-  /// If a test loaded custom fonts into this Flutter worker's process-global
-  /// `FontCollection`, the file that loaded them. Because `FontCollection`
+  /// The test files and `flutter_test_config.dart` files that loaded custom
+  /// fonts into this Flutter worker's process-global `FontCollection`, in a
+  /// test or when the worker declared its files. Because `FontCollection`
   /// cannot be cleared across `Spawn()`ed engines (flutter/flutter#78997,
   /// flutter/flutter#186925, passsy/hottest#39), `--isolate-fonts` recycles
   /// this worker before the next isolated unit (next test under
-  /// `--isolation=test`, next file under `--isolation=file`).
-  String? loadedFontsFile;
+  /// `--isolation=test`, next file under `--isolation=file`) that would not
+  /// load the same fonts, see `WorkerPool._hasOtherFonts`.
+  final Set<String> fontSources = {};
 
   /// Flutter engines this process spawned for tests. Their native memory is
   /// only freed when it exits, also across the reruns of `--watch`.
@@ -300,6 +302,7 @@ class Worker {
       case 'READY':
         final map = payload as Map;
         _vmPid = map['pid'] as int?;
+        fontSources.addAll((map['fontSources'] as List? ?? const []).cast<String>());
         final declarations = [
           for (final test in (map['tests'] as List).cast<Map>())
             (

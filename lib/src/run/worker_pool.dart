@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:hottest/src/cli/options.dart';
+import 'package:hottest/src/compile/entry.dart';
 import 'package:hottest/src/coverage.dart';
 import 'package:hottest/src/file_scheduler.dart';
 import 'package:hottest/src/perfetto_trace.dart';
@@ -130,6 +131,7 @@ class WorkerPool {
         undeclarable[file] = error;
       }
     }
+    _declaredFontSources.addAll(workers.expand((it) => it.fontSources));
     declarations = _merge(declared);
     _indexFiles();
     if (_options.fileReporters.isNotEmpty) {
@@ -265,6 +267,30 @@ class WorkerPool {
     _allWorkers.add(worker);
     return worker;
   }
+
+  /// The `flutter_test_config.dart` and test files that load fonts when a file
+  /// is declared, so also when its engine starts, before any test.
+  final Set<String> _declaredFontSources = {};
+
+  final Map<String, String?> _configs = {};
+
+  String? _configOf(String file) => _configs.putIfAbsent(file, () => configOf(file));
+
+  /// Whether [worker] has fonts that a fresh process does not have when it runs
+  /// [file], with [perTest] also those of an earlier test of [file]. Fonts of
+  /// the `flutter_test_config.dart` of [file] are the same in every process.
+  bool _hasOtherFonts(Worker worker, String file, {bool perTest = false}) =>
+      worker.fontSources.any((source) => source != _configOf(file) && (perTest || source != file));
+
+  /// The engine of [file], about to start in [worker], loads the fonts that
+  /// declaring the file loads.
+  void _loadsDeclaredFonts(Worker worker, String file) =>
+      worker.fontSources.addAll(_declaredFontSources.intersection({file, ?_configOf(file)}));
+
+  /// The files the replacement of the worker in [slot] declares: none when
+  /// declaring files loads fonts that it is replaced for.
+  Set<String> _replacementShard(int slot) =>
+      _options.isolateFonts && _declaredFontSources.isNotEmpty ? const {} : _shards[slot];
 
   Future<Map<int, TestResult>> runAll(List<String> names, String? filter, {ResourceMonitor? resourceMonitor}) async {
     final seed = _options.seed;
@@ -684,9 +710,7 @@ class WorkerPool {
           final decision = pick;
           final batchFile = splitTestName(names[batch.first]).$1;
           final fontsStale =
-              _options.isolateFonts &&
-              worker.loadedFontsFile != null &&
-              (isolation == Isolation.test || worker.loadedFontsFile != batchFile);
+              _options.isolateFonts && _hasOtherFonts(worker, batchFile, perTest: isolation == Isolation.test);
           // A file's tests stay in one worker with --isolation=file.
           final startsUnit = isolation == Isolation.test || worker.lastFile != batchFile;
           if (fontsStale || (startsUnit && isOversized(worker))) {
@@ -697,7 +721,7 @@ class WorkerPool {
             // unit (next test under --isolation=test, next file under
             // --isolation=file).
             await _retire(worker);
-            worker = _workers[slot] = await _spawn(shard: keepsWorkers ? _shards[slot] : const {});
+            worker = _workers[slot] = await _spawn(shard: keepsWorkers ? _replacementShard(slot) : const {});
             await worker.ready;
           }
           if (worker.hasExited) {
@@ -710,6 +734,7 @@ class WorkerPool {
           }
           worker.enginesSpawned += isolation == Isolation.test ? batch.length : (worker.lastFile == batchFile ? 0 : 1);
           worker.lastFile = batchFile;
+          _loadsDeclaredFonts(worker, batchFile);
           final pending = worker.runBatch(batch.map(_address).toList());
           var hung = false;
           for (var i = 0; i < batch.length; i++) {
@@ -782,7 +807,7 @@ class WorkerPool {
             results[index] = result;
             lastIndexOnSlot[slot] = index;
             if (result.fontsLoaded) {
-              worker.loadedFontsFile = file;
+              worker.fontSources.add(file);
             }
             // The round trip, as thousands of tiny tests take mostly that.
             scheduler.finished(index, ms: roundTrip.elapsedMilliseconds, setUpAllMs: result.setUpAllMs);
@@ -940,7 +965,7 @@ class WorkerPool {
         }) async {
           final pool = allowPhase2Pool && phase2Workers.isNotEmpty ? phase2Workers : retryWorkers;
           final cleanIndex = _options.isolateFonts
-              ? pool.lastIndexWhere((w) => w.loadedFontsFile == null || w.loadedFontsFile == file)
+              ? pool.lastIndexWhere((w) => !_hasOtherFonts(w, file))
               : pool.length - 1;
           // Reuse a slot even if its process must be replaced for fonts,
           // memory or coverage. Otherwise every dirty retry can add a process.
@@ -955,7 +980,7 @@ class WorkerPool {
           Future<Worker> replace(Worker? old) async {
             final slot = keepsWorkers && old != null ? _workers.indexOf(old) : -1;
             if (old != null) await _retire(old);
-            final fresh = await _spawn(shard: slot >= 0 ? _shards[slot] : const {});
+            final fresh = await _spawn(shard: slot >= 0 ? _replacementShard(slot) : const {});
             if (slot >= 0) {
               _workers[slot] = fresh;
             } else {
@@ -999,6 +1024,7 @@ class WorkerPool {
 
         Future<TestResult> runOneOn(Worker worker, int index) async {
           worker.enginesSpawned++;
+          _loadsDeclaredFonts(worker, splitTestName(names[index]).$1);
           final running = worker.runBatch([_address(index)]).single;
           final result = await untilHung(
             running,
@@ -1007,7 +1033,7 @@ class WorkerPool {
             maxLimit: rerunLimit(_historyTimingMs(names, index)),
           );
           if (result.fontsLoaded) {
-            worker.loadedFontsFile = splitTestName(names[index]).$1;
+            worker.fontSources.add(splitTestName(names[index]).$1);
           }
           return result;
         }
@@ -1336,6 +1362,7 @@ class WorkerPool {
     if (all.any((it) => it.undeclarable.isNotEmpty)) {
       return null;
     }
+    _declaredFontSources.addAll(_workers.expand((it) => it.fontSources));
     declarations = _merge(all);
     _indexFiles();
     return _names;
