@@ -571,8 +571,10 @@ class _FileEngine {
     return _next('RESULT');
   }
 
-  /// Runs the file's tearDownAlls and ends the engine or isolate.
-  Future<void> close({Future<void> Function(String isolateId)? drainIsolate}) async {
+  /// Runs the file's tearDownAlls and ends the engine or isolate. Returns the
+  /// errors of the tearDownAlls.
+  Future<List<String>> close({Future<void> Function(String isolateId)? drainIsolate}) async {
+    var tearDownErrors = const <String>[];
     try {
       if (!_exited.isCompleted) {
         final commands = _commands;
@@ -582,6 +584,7 @@ class _FileEngine {
           commands.send('EXIT');
           final bye = await Future.any<Map<String, Object?>?>([_next('BYE'), _exited.future.then((_) => null)]);
           final isolateId = bye?['isolateId'] as String?;
+          tearDownErrors = (bye?['tearDownErrors'] as List?)?.cast<String>() ?? const [];
           if (isolateId != null && drainIsolate != null && !_exited.isCompleted) {
             await drainIsolate(isolateId);
           } else if (bye != null && isolateId == null) {
@@ -598,6 +601,7 @@ class _FileEngine {
         _isolate?.kill(priority: Isolate.immediate);
       }
     }
+    return tearDownErrors;
   }
 
   /// Finishes closing an engine that is already ending itself right after
@@ -867,6 +871,14 @@ Future<void> _announceTearDown(String file) async {
   await stdout.flush();
 }
 
+/// Tells the coordinator which errors the tearDownAlls of [file] threw, which
+/// fail the run like in flutter test.
+void _reportTearDownErrors(String file, List<String> errors) {
+  if (errors.isNotEmpty) {
+    stdout.writeln('${protocolPrefix}TEARDOWN_FAILED ${jsonEncode({'file': file, 'errors': errors})}');
+  }
+}
+
 /// The tearDownAll that [_announceTearDown] announced ended.
 void _announceTornDown() => stdout.writeln('${protocolPrefix}TORN_DOWN {}');
 
@@ -980,7 +992,9 @@ Future<void> _runWorker(
       await _announceTearDown(current.file);
     }
     try {
-      await current?.close(drainIsolate: drainIsolate);
+      if (current != null) {
+        _reportTearDownErrors(current.file, await current.close(drainIsolate: drainIsolate));
+      }
     } finally {
       _resetDirectory();
       if (current != null) {
@@ -1151,6 +1165,9 @@ Future<void> _runWorker(
     return runZoned(() => runLiveTest(test, groups, output), zoneValues: {#test.runner.test_channel: hybridChannel});
   }
 
+  // What the tearDownAlls of this engine threw, for its BYE.
+  final tearDownErrors = <String>[];
+
   /// Tears down every active group from innermost back to [common], matching
   /// package:test's group-scoped `tearDownAll` lifecycle.
   Future<void> leaveGroupsTo(int common) async {
@@ -1162,9 +1179,17 @@ Future<void> _runWorker(
         if (groupFile != null) {
           await _announceTearDown(groupFile);
         }
-        await runLive(tearDownAll, leaving.path, StringBuffer());
+        // What a tearDownAll throws can miss its live test and reach the zone of
+        // the worker, see _runInZone.
+        final errors = _currentErrors = <String>[];
+        errors.addAll(await runLive(tearDownAll, leaving.path, StringBuffer()));
+        await Future<void>.delayed(Duration.zero);
+        _currentErrors = null;
         if (groupFile != null) {
+          _reportTearDownErrors(groupFile, errors);
           _announceTornDown();
+        } else {
+          tearDownErrors.addAll(errors);
         }
         if (_tearingDown.contains(_fileOf(leaving.path))) {
           setUpAllDone.remove(leaving.group);
@@ -1529,7 +1554,10 @@ Future<void> _runWorker(
   final drainId = activeCommands != null && _profiling && lookupPort != null
       ? developer.Service.getIsolateId(Isolate.current)
       : null;
-  send('BYE', {if (drainId != null) 'isolateId': drainId});
+  send('BYE', {
+    if (drainId != null) 'isolateId': drainId,
+    if (tearDownErrors.isNotEmpty) 'tearDownErrors': tearDownErrors,
+  });
   if (activeCommands != null || engineFile != null) {
     if (drainId != null) {
       // Keep this Flutter engine isolate alive until the host drains its CPU

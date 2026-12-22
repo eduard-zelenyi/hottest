@@ -288,6 +288,25 @@ void main() {
   test('runs after the other file crashed in tearDownAll', () => expect(true, isTrue));
 }
 ''');
+    // A file whose tearDownAlls throw: that of a group left for the next
+    // one, synchronously, and that of the file, asynchronously.
+    writeTest('teardown_throws_test.dart', '''
+import 'package:test/test.dart';
+
+void main() {
+  tearDownAll(() async {
+    await Future<void>.delayed(Duration.zero);
+    fail('file cleanup failed');
+  });
+  group('a', () {
+    tearDownAll(() => fail('group cleanup failed'));
+    test('passes in a', () {});
+  });
+  group('b', () {
+    test('passes in b', () {});
+  });
+}
+''');
     // 13. A file that passes, then one that crashes the worker process.
     File('$projectRoot/lib/before_crash.dart').writeAsStringSync('''
 int ranBeforeCrash() {
@@ -718,6 +737,18 @@ void main() {
     expect(stateSection, contains('DA:9,0'));
     expect(stateSection, contains('DA:13,1'));
   });
+
+  for (final isolation in ['file', 'test']) {
+    test('a tearDownAll that throws fails the run with --isolation=$isolation', () async {
+      final run = await runHottest(['--workers=1', '--isolation=$isolation', 'test/teardown_throws_test.dart']);
+      expect(run.exitCode, 1, reason: run.combined);
+      expect(run.tests['a passes in a'], (result: 'success', skipped: false));
+      expect(run.tests['b passes in b'], (result: 'success', skipped: false));
+      expect(run.tests['(tearDownAll)'], (result: 'failure', skipped: false));
+      expect(run.stdout, contains('group cleanup failed'));
+      expect(run.stdout, contains('file cleanup failed'));
+    });
+  }
 
   test('a tearDownAll that crashes the worker as its last file keeps the results and is reported', () async {
     final run = await runHottest(['--workers=1', 'test/teardown_crash_test.dart']);
