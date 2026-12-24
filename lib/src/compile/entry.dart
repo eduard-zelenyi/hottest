@@ -73,6 +73,9 @@ Future<File> writeEntry(List<String> testFiles, {required Sdk sdk}) async {
       buffer.writeln("    goldenFileComparator = LocalFileComparator(_projectDirectory.resolve('${Uri.file(file)}'));");
     }
     buffer.writeln('    await ($execute)(() async {');
+    if (config != null) {
+      buffer.writeln("      configSetUp('$config');");
+    }
     if (flutter) {
       // Before the file's own setUp, which may replace the comparator for
       // each test, as setUp callbacks run in the order they are declared.
@@ -110,6 +113,7 @@ Future<File> writeEntry(List<String> testFiles, {required Sdk sdk}) async {
       ..writeln('    ui.IsolateNameServer.registerPortWithName(port, name);')
       ..writeln('  };')
       ..writeln('  lookupPort = ui.IsolateNameServer.lookupPortByName;')
+      ..writeln('  watchSystemFonts = _watchSystemFonts;')
       ..writeln('  TestWidgetsFlutterBinding.ensureInitialized();');
   }
   buffer

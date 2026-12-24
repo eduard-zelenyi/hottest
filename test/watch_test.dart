@@ -55,6 +55,78 @@ void main() {
     addTearDown(fixture.dispose);
     await _editReloadRerun(fixture, testImport: 'package:flutter_test/flutter_test.dart', testFunction: 'testWidgets');
   });
+
+  test(
+    'Flutter: --isolate-fonts drops the fonts of the run before',
+    () async {
+      final fixture = await Fixture.flutter('hottest_watch_fonts_');
+      addTearDown(fixture.dispose);
+      String fonts({required bool load}) =>
+          '''
+import 'dart:io';
+import 'dart:ui';
+
+Future<void> loadAllAppFonts() async {
+  final artifacts = File(Platform.resolvedExecutable).parent.parent.parent;
+  final roboto = File('\${artifacts.path}/material_fonts/Roboto-Regular.ttf');
+  if ($load) await loadFontFromList(roboto.readAsBytesSync(), fontFamily: 'Config');
+}
+''';
+      String config({required bool load}) =>
+          '''
+import 'dart:async';
+import 'package:fixture/fonts.dart';
+
+Future<void> testExecutable(FutureOr<void> Function() testMain) async {
+  if ($load) await loadAllAppFonts();
+  await testMain();
+}
+''';
+      fixture
+        ..write('lib/fonts.dart', fonts(load: true))
+        ..write('test/flutter_test_config.dart', config(load: true))
+        ..write('test/font_test.dart', '''
+import 'dart:io';
+import 'dart:ui';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('draws squares', () {
+    for (final family in ['Config', 'File']) {
+      final builder = ParagraphBuilder(ParagraphStyle(fontFamily: family, fontSize: 10))..addText('Hello');
+      final paragraph = builder.build()..layout(const ParagraphConstraints(width: 1000));
+      expect(paragraph.maxIntrinsicWidth, 50, reason: family);
+    }
+  });
+  test('loads a font', () async {
+    final artifacts = File(Platform.resolvedExecutable).parent.parent.parent;
+    final roboto = File('\${artifacts.path}/material_fonts/Roboto-Regular.ttf');
+    await loadFontFromList(roboto.readAsBytesSync(), fontFamily: 'File');
+  });
+}
+''');
+
+      final watch = await fixture.watch(['--workers=1', '--isolate-fonts', 'test/font_test.dart']);
+      await watch.nextSummary(failed: 1, passed: 1);
+      await watch.next('Watching ');
+
+      // The config calls it from another library.
+      fixture.write('lib/fonts.dart', fonts(load: false));
+      await watch.nextSummary(passed: 2);
+      fixture.write('lib/fonts.dart', fonts(load: true));
+      await watch.nextSummary(failed: 1, passed: 1);
+      fixture.write('test/flutter_test_config.dart', config(load: false));
+      await watch.nextSummary(passed: 2);
+      expect(watch.log, isNot(contains(RegExp('restart', caseSensitive: false))));
+
+      // The last test of the run before loaded a font. Both names match.
+      watch.send('a');
+      await watch.nextSummary(passed: 2, filter: 'a');
+      expect(await watch.quit(), 0, reason: watch.log);
+    },
+    tags: 'flutter',
+    skip: skipWithoutFlutter,
+  );
 }
 
 /// Edits a library under a running `hottest --watch` like a user, and reads

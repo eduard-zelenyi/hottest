@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:hottest/src/cli/options.dart';
+import 'package:hottest/src/compile/entry.dart';
 import 'package:hottest/src/coverage.dart';
 import 'package:hottest/src/file_scheduler.dart';
 import 'package:hottest/src/perfetto_trace.dart';
@@ -265,6 +266,24 @@ class WorkerPool {
     _allWorkers.add(worker);
     return worker;
   }
+
+  final Map<String, String?> _configs = {};
+
+  String? _configOf(String file) => _configs.putIfAbsent(file, () => configOf(file));
+
+  /// Pure Dart has no fonts to isolate.
+  bool get _isolateFonts => _sdk.isFlutter && _options.isolateFonts;
+
+  /// Whether [worker] has fonts that a fresh process does not have when an
+  /// engine of [file] starts, also those of an earlier engine of [file]. Fonts
+  /// of the `flutter_test_config.dart` of [file] are the same in every process
+  /// that runs the same code.
+  bool _hasOtherFonts(Worker worker, String file) =>
+      _isolateFonts && (worker.hasFontsOfOldCode || worker.fontSources.any((source) => source != _configOf(file)));
+
+  /// The files the replacement of the worker in [slot] declares: none with
+  /// `--isolate-fonts`, as declaring them can load the fonts it is replaced for.
+  Set<String> _replacementShard(int slot) => _isolateFonts ? const {} : _shards[slot];
 
   Future<Map<int, TestResult>> runAll(List<String> names, String? filter, {ResourceMonitor? resourceMonitor}) async {
     final seed = _options.seed;
@@ -576,7 +595,7 @@ class WorkerPool {
       if (!await closeFileEngine(slot)) {
         // Timed out or crashed in tearDownAll (reported via tearDownCrashes).
         if (keepsWorkers) {
-          final replacement = _workers[slot] = await _spawn(shard: _shards[slot]);
+          final replacement = _workers[slot] = await _spawn(shard: _replacementShard(slot));
           await replacement.ready;
         }
         return;
@@ -646,7 +665,9 @@ class WorkerPool {
           if (_workers[slot].hasExited) {
             await _salvageCoverage(_workers[slot]);
             try {
-              final replacement = _workers[slot] = await _spawn(shard: keepsWorkers ? _shards[slot] : const {});
+              final replacement = _workers[slot] = await _spawn(
+                shard: keepsWorkers ? _replacementShard(slot) : const {},
+              );
               await replacement.ready;
             } on Object catch (error) {
               if (!scheduler.tryReleaseSlot(slot) || concurrency.live <= 1) {
@@ -659,7 +680,7 @@ class WorkerPool {
           }
           // A font load can require a fresh process for the very next test.
           // Wait for that result before sending another RUN to this worker.
-          final checkFontsPerTest = _sdk.isFlutter && _options.isolateFonts && isolation == Isolation.test;
+          final checkFontsPerTest = _isolateFonts && isolation == Isolation.test;
           final int maxBatch;
           if (checkFontsPerTest) {
             maxBatch = 1;
@@ -683,13 +704,13 @@ class WorkerPool {
           var worker = _workers[slot];
           final decision = pick;
           final batchFile = splitTestName(names[batch.first]).$1;
-          final fontsStale =
-              _options.isolateFonts &&
-              worker.loadedFontsFile != null &&
-              (isolation == Isolation.test || worker.loadedFontsFile != batchFile);
           // A file's tests stay in one worker with --isolation=file.
           final startsUnit = isolation == Isolation.test || worker.lastFile != batchFile;
-          if (fontsStale || (startsUnit && isOversized(worker))) {
+          if (_isolateFonts && startsUnit && worker.lastFile != null && !worker.hasExited) {
+            // Its tearDownAll can load fonts too.
+            await closeFileEngine(slot);
+          }
+          if (startsUnit && (_hasOtherFonts(worker, batchFile) || isOversized(worker))) {
             // flutter_tester's native FontCollection is shared across Spawn()ed
             // engines in the same worker process and cannot be cleared
             // (flutter/flutter#78997, flutter/flutter#186925, passsy/hottest#39),
@@ -697,7 +718,7 @@ class WorkerPool {
             // unit (next test under --isolation=test, next file under
             // --isolation=file).
             await _retire(worker);
-            worker = _workers[slot] = await _spawn(shard: keepsWorkers ? _shards[slot] : const {});
+            worker = _workers[slot] = await _spawn(shard: keepsWorkers ? _replacementShard(slot) : const {});
             await worker.ready;
           }
           if (worker.hasExited) {
@@ -712,6 +733,9 @@ class WorkerPool {
           worker.lastFile = batchFile;
           final pending = worker.runBatch(batch.map(_address).toList());
           var hung = false;
+          // Its engine ended without telling which fonts it loaded, so the rest
+          // of its file gets a new process, see isReplaced in worker.dart.
+          var engineEnded = false;
           for (var i = 0; i < batch.length; i++) {
             final index = batch[i];
             final (file, name) = splitTestName(names[index]);
@@ -781,9 +805,6 @@ class WorkerPool {
             }
             results[index] = result;
             lastIndexOnSlot[slot] = index;
-            if (result.fontsLoaded) {
-              worker.loadedFontsFile = file;
-            }
             // The round trip, as thousands of tiny tests take mostly that.
             scheduler.finished(index, ms: roundTrip.elapsedMilliseconds, setUpAllMs: result.setUpAllMs);
             live?.timeline?.finish(slot, failed: result.outcome == TestOutcome.failed);
@@ -797,25 +818,26 @@ class WorkerPool {
               expected: expected(index),
               errors: result.errors,
             );
-            if (hung || worker.hasExited) {
+            engineEnded = _isolateFonts && result.infraFailure && !hung;
+            if (hung || engineEnded || worker.hasExited) {
               // The rest of the batch never ran in it.
               scheduler.giveBack(batch.sublist(i + 1));
               break;
             }
           }
-          if (!hung && !worker.hasExited) {
+          if (!hung && !engineEnded && !worker.hasExited) {
             _snapshotCoverage(worker);
           }
-          if (hung || worker.hasExited) {
+          if (hung || engineEnded || worker.hasExited) {
             // Hung or crashed: replace the worker. The test already failed.
             // An idle one exits, so its tearDownAll cleans up. The tests that
             // passed in it before keep their coverage.
-            await _salvageCoverage(worker);
+            await _salvageCoverage(worker, forceCompile: engineEnded);
             await (worker.isIdle ? worker.exit() : worker.kill());
             if (!keepsWorkers && scheduler.isDrained) {
               return;
             }
-            final replacement = _workers[slot] = await _spawn(shard: _shards[slot]);
+            final replacement = _workers[slot] = await _spawn(shard: _replacementShard(slot));
             await replacement.ready;
           }
         }
@@ -939,9 +961,7 @@ class WorkerPool {
           required bool taintOnFalse,
         }) async {
           final pool = allowPhase2Pool && phase2Workers.isNotEmpty ? phase2Workers : retryWorkers;
-          final cleanIndex = _options.isolateFonts
-              ? pool.lastIndexWhere((w) => w.loadedFontsFile == null || w.loadedFontsFile == file)
-              : pool.length - 1;
+          final cleanIndex = pool.lastIndexWhere((w) => !_hasOtherFonts(w, file));
           // Reuse a slot even if its process must be replaced for fonts,
           // memory or coverage. Otherwise every dirty retry can add a process.
           Worker? borrowed;
@@ -955,7 +975,7 @@ class WorkerPool {
           Future<Worker> replace(Worker? old) async {
             final slot = keepsWorkers && old != null ? _workers.indexOf(old) : -1;
             if (old != null) await _retire(old);
-            final fresh = await _spawn(shard: slot >= 0 ? _shards[slot] : const {});
+            final fresh = await _spawn(shard: slot >= 0 ? _replacementShard(slot) : const {});
             if (slot >= 0) {
               _workers[slot] = fresh;
             } else {
@@ -974,7 +994,8 @@ class WorkerPool {
               if (!worker.isIdle) break;
               // A failed retry can also mask a passing retry in this same
               // file: its hits would already be in the next diff's baseline.
-              if (!cleanForCoverage || isOversized(worker)) {
+              // Fonts of the file's earlier tests could make it pass too.
+              if (!cleanForCoverage || isOversized(worker) || _hasOtherFonts(worker, file)) {
                 worker = await replace(worker);
                 cleanForCoverage = true;
               }
@@ -988,7 +1009,7 @@ class WorkerPool {
               await worker.kill();
               final slotIndex = _workers.indexOf(worker);
               if (keepsWorkers && slotIndex >= 0) {
-                final replacement = _workers[slotIndex] = await _spawn(shard: _shards[slotIndex]);
+                final replacement = _workers[slotIndex] = await _spawn(shard: _replacementShard(slotIndex));
                 await replacement.ready;
               }
             }
@@ -1000,16 +1021,12 @@ class WorkerPool {
         Future<TestResult> runOneOn(Worker worker, int index) async {
           worker.enginesSpawned++;
           final running = worker.runBatch([_address(index)]).single;
-          final result = await untilHung(
+          return await untilHung(
             running,
             declarations[index].timeoutMs,
             (limit) => TestResult(limit.inMilliseconds, [hungMessage(limit)], worker.log, infraFailure: true),
             maxLimit: rerunLimit(_historyTimingMs(names, index)),
           );
-          if (result.fontsLoaded) {
-            worker.loadedFontsFile = splitTestName(names[index]).$1;
-          }
-          return result;
         }
 
         // Phase 1: retries that can change a test to flaky (test #0 /
@@ -1235,7 +1252,10 @@ class WorkerPool {
   /// snapshot, as when its process crashed.
   ///
   /// Only for workers whose coverage counts, like a worker of [_retire].
-  Future<void> _salvageCoverage(Worker worker) async {
+  ///
+  /// [forceCompile] also reports code that never ran, which takes a worker
+  /// that is not stuck.
+  Future<void> _salvageCoverage(Worker worker, {bool forceCompile = false}) async {
     if (_options.coveragePath == null || _coverageCollected.contains(worker)) {
       return;
     }
@@ -1251,7 +1271,7 @@ class WorkerPool {
     worker.coverageSnapshot = null;
     if (!worker.hasExited) {
       try {
-        report = await worker.coverage(packageName(), forceCompile: false).timeout(const Duration(seconds: 5));
+        report = await worker.coverage(packageName(), forceCompile: forceCompile).timeout(const Duration(seconds: 5));
       } on Object {
         // Stuck too deep to answer, or exited meanwhile. The kill that
         // follows disposes the connection, which ends the request.
@@ -1316,6 +1336,9 @@ class WorkerPool {
   /// Reloads [delta] into every worker. False when a worker rejected it.
   Future<bool> hotReload(String delta) async {
     final reports = await Future.wait(_workers.map((w) => w.reload(delta)));
+    for (final worker in _workers) {
+      worker.hasFontsOfOldCode |= worker.fontSources.isNotEmpty;
+    }
     return reports.every((ok) => ok);
   }
 
