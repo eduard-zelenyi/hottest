@@ -245,7 +245,7 @@ void main() {
         });
 
         for (final configFirst in [true, false]) {
-          final order = configFirst ? 'before' : 'after';
+          final order = configFirst ? 'after' : 'before';
           test('--isolate-fonts keeps fonts of a flutter_test_config.dart from the files $order it', () async {
             const withConfig = ['test/config_fonts/a_test.dart', 'test/config_fonts/b_test.dart'];
             const plain = 'test/without_config_fonts_test.dart';
@@ -270,6 +270,72 @@ void main() {
             expect(pid('.config_a_pid'), pid('.config_b_pid'), reason: 'files with the same config share a worker');
           });
         }
+
+        test('--isolate-fonts keeps fonts from later files wherever a file loads them', () async {
+          // Each file checks that it sees no fonts but its own.
+          const files = [
+            'test/fonts_in_config/a_test.dart',
+            'test/fonts_in_custom_binding/a_test.dart',
+            'test/fonts_in_main_test.dart',
+            'test/fonts_without_binding_test.dart',
+            'test/fonts_in_tear_down_all_test.dart',
+            'test/no_fonts_test.dart',
+          ];
+          // The longest file runs first.
+          fixture.write(
+            'build/hottest/timings.json',
+            jsonEncode({
+              'version': 1,
+              'files': {
+                for (final (i, file) in files.indexed) file: [900 - i * 100],
+              },
+            }),
+          );
+          final isolated = await run(['--isolate-fonts', ...files]);
+          expect(isolated.exitCode, 0, reason: isolated.combined);
+          expect(isolated.stdout, _noFlaky);
+          expect(isolated.tests, {
+            'config': passed,
+            'custom binding': passed,
+            'main': passed,
+            'without binding': passed,
+            'tearDownAll': passed,
+            'no fonts': passed,
+          });
+
+          // Quick tests, so the worker gets all of the file at once.
+          const killing = 'test/fonts_then_kill_test.dart';
+          fixture
+            ..runCounts()
+            ..write('build/hottest/timings.json', '{"version":1,"files":{"$killing":[1,1,1]}}');
+          final killed = await run(['--isolate-fonts', '--coverage', killing]);
+          expect(killed.exitCode, 1, reason: killed.combined);
+          expect(killed.stdout, _noFlaky);
+          expect(killed.tests, {'loads a font, kills its engine': failed, 'runs without the font': passed});
+          expect(fixture.runCounts(), {'runs without the font': 1});
+
+          // No other worker adds the code that never ran.
+          final killedLast = await run(['--isolate-fonts', '--coverage', '--name', 'kills its engine', killing]);
+          expect(killedLast.tests, {'loads a font, kills its engine': failed});
+          expect(
+            File('${fixture.root}/coverage/lcov.info').readAsStringSync(),
+            contains('SF:lib/state.dart\nDA:5,0'),
+            reason: 'coverage also lists code that never ran',
+          );
+
+          final killedInTearDown = await run([
+            '--isolate-fonts',
+            'test/fonts_then_kill_in_tear_down_all_test.dart',
+            'test/no_fonts_test.dart',
+          ]);
+          expect(killedInTearDown.exitCode, 0, reason: killedInTearDown.combined);
+          expect(killedInTearDown.stdout, _noFlaky);
+          expect(killedInTearDown.tests, {'kills in tearDownAll': passed, 'no fonts': passed});
+
+          final shared = await run(files);
+          expect(shared.exitCode, 1, reason: shared.combined);
+          expect(shared.tests['no fonts'], failed, reason: 'without --isolate-fonts the fonts leak');
+        });
       });
     }
 
@@ -295,6 +361,13 @@ void main() {
         expect(run.stdout, _noFlaky);
         expect(run.stdout, contains('passed alone in a fresh engine'));
         expect(fixture.runCounts(), {'pollutes a static': 1, 'fails after it, passes alone': 2});
+      });
+
+      test('--isolate-fonts reruns a failed test without the fonts of earlier tests of its file', () async {
+        final run = await fixture.run(['--isolate-fonts', '--workers=1', 'test/fonts_in_file_test.dart']);
+        expect(run.exitCode, 1, reason: run.combined);
+        expect(run.tests, {'loads a font': passed, 'fails with it, passes alone': failed});
+        expect(run.stdout, contains('passed alone in a fresh engine'));
       });
 
       test('a test that fails alone too is a failure, every test runs at most twice', () async {
@@ -682,8 +755,132 @@ void main() {
     File('.font_b_pid').writeAsStringSync('\$pid');
   });
 }
+''')
+    ..write('lib/fonts.dart', '''
+import 'dart:io';
+import 'dart:ui';
+
+const _families = ['Config', 'CustomBinding', 'Main', 'WithoutBinding', 'TearDownAll', 'InFile'];
+
+var mainStarted = false;
+
+/// Loads Roboto as [family], without a binding.
+Future<void> loadRoboto(String family) {
+  final artifacts = File(Platform.resolvedExecutable).parent.parent.parent;
+  final roboto = File('\${artifacts.path}/material_fonts/Roboto-Regular.ttf');
+  return loadFontFromList(roboto.readAsBytesSync(), fontFamily: family);
+}
+
+/// The families that draw text as Roboto, not as the squares of the test font.
+Set<String> loadedFonts() => {
+  for (final family in _families)
+    if (_width(family) != 50) family,
+};
+
+double _width(String family) {
+  final builder = ParagraphBuilder(ParagraphStyle(fontFamily: family, fontSize: 10))..addText('Hello');
+  return (builder.build()..layout(const ParagraphConstraints(width: 1000))).maxIntrinsicWidth;
+}
+''')
+    ..write('test/fonts_in_config/flutter_test_config.dart', '''
+import 'dart:async';
+import 'package:fixture/fonts.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Future<void> testExecutable(FutureOr<void> Function() testMain) async {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  await loadRoboto('Config');
+  final declared = testMain();
+  // As with flutter test, which calls main right away.
+  if (!mainStarted) throw StateError('main was deferred');
+  await declared;
+}
+''')
+    ..write('test/fonts_in_config/a_test.dart', _fontTest('config', ['Config']))
+    ..write('test/fonts_in_custom_binding/flutter_test_config.dart', '''
+import 'dart:async';
+import 'package:fixture/fonts.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class CustomBinding extends AutomatedTestWidgetsFlutterBinding {}
+
+Future<void> testExecutable(FutureOr<void> Function() testMain) async {
+  CustomBinding();
+  await loadRoboto('CustomBinding');
+  await testMain();
+}
+''')
+    ..write('test/fonts_in_custom_binding/a_test.dart', _fontTest('custom binding', ['CustomBinding']))
+    ..write('test/fonts_in_main_test.dart', _fontTest('main', ['Main'], main: "await loadRoboto('Main');"))
+    ..write(
+      'test/fonts_without_binding_test.dart',
+      _fontTest('without binding', ['WithoutBinding'], body: "await loadRoboto('WithoutBinding');"),
+    )
+    ..write(
+      'test/fonts_in_tear_down_all_test.dart',
+      _fontTest('tearDownAll', [], main: "tearDownAll(() => loadRoboto('TearDownAll'));"),
+    )
+    ..write('test/no_fonts_test.dart', _fontTest('no fonts', []))
+    ..write('test/fonts_then_kill_test.dart', '''
+import 'dart:isolate';
+import 'package:fixture/fonts.dart';
+import 'package:fixture/runs.dart';
+import 'package:fixture/state.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  tearDownAll(() => counter = 0);
+  test('loads a font, kills its engine', () async {
+    await loadRoboto('InFile');
+    Isolate.current.kill(priority: Isolate.immediate);
+    await Future<void>.delayed(const Duration(minutes: 1));
+  });
+  test('runs without the font', () {
+    recordRun('runs without the font');
+    expect(loadedFonts(), isEmpty);
+  });
+}
+''')
+    ..write('test/fonts_then_kill_in_tear_down_all_test.dart', '''
+import 'dart:isolate';
+import 'package:fixture/fonts.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  tearDownAll(() async {
+    await loadRoboto('TearDownAll');
+    Isolate.current.kill(priority: Isolate.immediate);
+    await Future<void>.delayed(const Duration(minutes: 1));
+  });
+  test('kills in tearDownAll', () {});
+}
+''')
+    ..write('test/fonts_in_file_test.dart', '''
+import 'package:fixture/fonts.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('loads a font', () => loadRoboto('InFile'));
+  test('fails with it, passes alone', () => expect(loadedFonts(), isEmpty));
+}
 ''');
 }
+
+/// A test file whose test [name] sees the [fonts] and no others.
+String _fontTest(String name, List<String> fonts, {String main = '', String body = ''}) =>
+    '''
+import 'package:fixture/fonts.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Future<void> main() async {
+  mainStarted = true;
+  $main
+  test('$name', () async {
+    $body
+    expect(loadedFonts(), <String>{${fonts.map((it) => "'$it'").join(', ')}});
+  });
+}
+''';
 
 /// port_test.dart, whose setUpAll binds [port] by number.
 void _writePortTest(Fixture fixture, int port) {
