@@ -243,6 +243,33 @@ void main() {
             reason: 'another file must get a recycled worker with clean FontCollection',
           );
         });
+
+        for (final configFirst in [true, false]) {
+          final order = configFirst ? 'before' : 'after';
+          test('--isolate-fonts keeps fonts of a flutter_test_config.dart from the files $order it', () async {
+            const withConfig = ['test/config_fonts/a_test.dart', 'test/config_fonts/b_test.dart'];
+            const plain = 'test/without_config_fonts_test.dart';
+            const pids = ['.config_font_pids', '.config_a_pid', '.config_b_pid'];
+            pids.forEach(fixture.delete);
+            // The longest file runs first.
+            fixture.write(
+              'build/hottest/timings.json',
+              jsonEncode({
+                'version': 1,
+                'files': {
+                  for (final file in withConfig) file: [if (configFirst) 900 else 100],
+                  plain: [500],
+                },
+              }),
+            );
+            final isolated = await run(['--isolate-fonts', ...withConfig, plain]);
+            expect(isolated.exitCode, 0, reason: isolated.combined);
+            expect(isolated.stdout, _noFlaky);
+            expect(isolated.tests, hasLength(3));
+            String pid(String name) => File('${fixture.root}/$name').readAsStringSync().trim();
+            expect(pid('.config_a_pid'), pid('.config_b_pid'), reason: 'files with the same config share a worker');
+          });
+        }
       });
     }
 
@@ -602,6 +629,47 @@ void main() {
   });
   testWidgets('loads a custom font (second)', (tester) async {
     File('.font_a_pids').writeAsStringSync('\$pid\\n', mode: FileMode.append);
+  });
+}
+''')
+    ..write('test/config_fonts/flutter_test_config.dart', '''
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Future<void> testExecutable(FutureOr<void> Function() testMain) async {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  await (FontLoader('ConfigTestFont')..addFont(Future.value(ByteData(0)))).load();
+  File('.config_font_pids').writeAsStringSync('\$pid\\n', mode: FileMode.append);
+  await testMain();
+}
+''')
+    ..write('test/config_fonts/a_test.dart', '''
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('a runs with the fonts of its config', () => File('.config_a_pid').writeAsStringSync('\$pid'));
+}
+''')
+    ..write('test/config_fonts/b_test.dart', '''
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('b runs with the fonts of its config', () => File('.config_b_pid').writeAsStringSync('\$pid'));
+}
+''')
+    ..write('test/without_config_fonts_test.dart', '''
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('runs without the fonts of another config', () {
+    // This process may load them later, for the files of that config.
+    expect(File('.config_font_pids').readAsLinesSync(), isNot(contains('\$pid')));
   });
 }
 ''')

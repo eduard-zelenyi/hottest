@@ -174,6 +174,32 @@ Map<String, String> Function()? flutterSettings;
 /// was attached. Set by the entry of a Flutter project.
 bool Function(void Function() onFontsLoaded)? watchSystemFonts;
 
+/// The `flutter_test_config.dart` and test files that loaded fonts while the
+/// worker's own isolate declared files. The fonts stay in its process, and the
+/// engine of each file loads those of its config again.
+final _fontSources = <String>{};
+
+/// Whether the worker's own isolate notices fonts, and noticed any since the
+/// last [_noteFonts].
+bool _watchesFonts = false;
+bool _fontsLoaded = false;
+
+Future<void> _noteFonts(String source) async {
+  if (!_watchesFonts) {
+    return;
+  }
+  // The binding may hear of the fonts only after their load completed.
+  await Future<void>.delayed(Duration.zero);
+  if (_fontsLoaded) {
+    _fontsLoaded = false;
+    _fontSources.add(source);
+  }
+}
+
+/// The `flutter_test_config.dart` at [path] set up what it does and runs the
+/// main of a file now.
+Future<void> configSetUp(String path) => _noteFonts(path);
+
 /// [flutterSettings] when this engine ran its first test, before the setUpAll
 /// of the file: what a fresh engine starts with.
 Map<String, String>? _initialSettings;
@@ -765,6 +791,7 @@ Future<void> declareFile(
     _notDeclared[path] = '$error\n$stack';
     return;
   } finally {
+    await _noteFonts(path);
     _resetDirectory();
   }
   _filePaths.add(path);
@@ -1105,6 +1132,9 @@ Future<void> _runWorker(
   }
 
   final declareStartUs = _profiling && relays ? developer.Timeline.now : 0;
+  if (relays) {
+    _watchesFonts = watchSystemFonts?.call(() => _fontsLoaded = true) ?? false;
+  }
   var suite = await declare();
   if (_profiling && relays) {
     final count = _filePaths.length + _engineTests.length;
@@ -1196,6 +1226,7 @@ Future<void> _runWorker(
         for (final tests in _engineTests.values) ...tests,
       ],
       'undeclarable': _undeclarable,
+      if (_fontSources.isNotEmpty) 'fontSources': [..._fontSources],
     });
   }
 
