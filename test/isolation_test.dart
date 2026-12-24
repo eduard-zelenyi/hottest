@@ -307,6 +307,25 @@ void main() {
   });
 }
 ''');
+    // Its tearDownAll needs the second test, which a recheck of the first
+    // one alone does not run.
+    writeTest('teardown_recheck_test.dart', '''
+import 'dart:io';
+import 'package:test/test.dart';
+
+late String resource;
+
+void main() {
+  tearDownAll(() => resource.length);
+  test('passes on a recheck', () {
+    final marker = File('.teardown_recheck_marker');
+    final isRecheck = marker.existsSync();
+    marker.writeAsStringSync('');
+    expect(isRecheck, isTrue);
+  });
+  test('sets the resource', () => resource = 'set');
+}
+''');
     // 13. A file that passes, then one that crashes the worker process.
     File('$projectRoot/lib/before_crash.dart').writeAsStringSync('''
 int ranBeforeCrash() {
@@ -749,6 +768,12 @@ void main() {
       expect(run.stdout, contains('file cleanup failed'));
     });
   }
+
+  test('a tearDownAll that throws only in a recheck does not fail the run', () async {
+    final run = await runHottest(['--workers=1', 'test/teardown_recheck_test.dart']);
+    expect(run.exitCode, 0, reason: run.combined);
+    expect(run.stdout, contains('1 flaky'));
+  });
 
   test('a tearDownAll that crashes the worker as its last file keeps the results and is reported', () async {
     final run = await runHottest(['--workers=1', 'test/teardown_crash_test.dart']);

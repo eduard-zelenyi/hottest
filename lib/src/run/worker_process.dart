@@ -274,6 +274,10 @@ class Worker {
   /// any library that loads fonts, also one a `flutter_test_config.dart` calls.
   bool hasFontsOfOldCode = false;
 
+  /// Whether it runs a failed test again, alone. A tearDownAll can throw then
+  /// just because the other tests of the file did not run.
+  bool isRechecking = false;
+
   /// Flutter engines this process spawned for tests. Their native memory is
   /// only freed when it exits, also across the reruns of `--watch`.
   int enginesSpawned = 0;
@@ -426,8 +430,10 @@ class Worker {
       case 'TEARING_DOWN':
         _tearingDown = (payload as Map)['file'] as String;
       case 'TEARDOWN_FAILED':
-        final map = payload as Map;
-        (_tearDownFailures[map['file'] as String] ??= {}).addAll((map['errors'] as List).cast<String>());
+        if (!isRechecking) {
+          final map = payload as Map;
+          (_tearDownFailures[map['file'] as String] ??= {}).addAll((map['errors'] as List).cast<String>());
+        }
       case 'TORN_DOWN':
         _tearingDown = null;
       case 'DRAIN_ISOLATE':
